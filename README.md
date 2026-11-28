@@ -13,12 +13,10 @@ Last.fm ── producer batch (Celery, mỗi giờ) ──► Kafka events.bronz
               ▼                                                         ▼                            ▼
    HBase: event thô, fact_listen,                        Redis (DB 2): khử trùng event_id,           │
    snapshot theo user/ngày                               thống kê user, top-K 5 phút → 24 giờ        │
-              │                                                         │                            │
-              └────────────────────────────┬────────────────────────────┴────────────────────────────┘
-                                           ▼
-                                  API HTTP (api/server.py)
-                                           │
-                                  Dashboard Streamlit (ui/app.py)
+                                                                                                     ▼
+                                                                                          API HTTP Batch Gold
+                                                                                                     │
+                                                                                          Dashboard Streamlit
 ```
 
 ---
@@ -93,7 +91,7 @@ docker compose --profile replay run --rm replay python stream/producer/replay_sc
 
 ## 3. Truy cập Dashboard & HTTP API
 
-* **Dashboard Streamlit:** `http://localhost:8501` — chuyển đổi giữa **Trực tuyến** (Stream) và **Batch Gold** ở thanh bên.
+* [Dashboard Batch Gold](http://localhost:8501) mở mục **Giờ và thứ trong tuần**, gồm 24 giờ UTC, bảy thứ và biểu đồ nhiệt 7 × 24. Mục **Ngày thường và cuối tuần** so sánh hai loại ngày. Bấm **Làm mới kết quả Gold** để đọc lần xuất hoàn tất mới nhất.
 * **Endpoints của HTTP API (`http://localhost:8001`):**
 
 ```powershell
@@ -102,21 +100,29 @@ Invoke-RestMethod 'http://localhost:8001/health'
 
 # Batch Gold: lấy manifest mới nhất và đọc bảng phân trang (limit 1..1000)
 $gold = Invoke-RestMethod 'http://localhost:8001/batch/gold'
-$page = Invoke-RestMethod "http://localhost:8001/batch/gold/listening_sessions?run_id=$($gold.run_id)&offset=0&limit=100"
+$page = Invoke-RestMethod "http://localhost:8001/batch/gold/weekday_hour_distribution?run_id=$($gold.run_id)&limit=168"
 $page.rows
-
-# Stream: thống kê user, xu hướng, lịch sử HBase và bảng xếp hạng toàn hệ thống
-curl "http://localhost:8001/users/<username>/analytics?top=10&recent=10"
-curl "http://localhost:8001/users/<username>/trend?n=20"
-curl "http://localhost:8001/users/<username>/events?limit=20"
-curl "http://localhost:8001/global/top?kind=tracks&window=1h&k=10"
-python stream/tools/show_user_analytics.py <username>
 ```
+
+### Thể loại ưa thích
+
+Chọn **Thể loại ưa thích** trên dashboard. Gold dùng `fact_listen.tags` của Silver (ưu tiên tag bài hát, sau đó dùng tag nghệ sĩ). Một lượt có ba tag hợp lệ đóng góp ⅓ lượt quy đổi cho mỗi tag. Dashboard hiển thị số lượt và số người có tag. Tỷ lệ thể loại của từng người dùng mẫu số là số lượt có tag của người đó. Các thống kê giờ và thứ ở màn hình chính vẫn tính toàn bộ lượt nghe.
+
+| Bảng sau `/batch/gold/` | Cách đọc |
+|---|---|
+| `user_genre_top` | Top 10 tag của từng người. `pct` là phần trăm trên toàn bộ gu của người đó. `so_luot` đếm sự kiện mang tag, `luot_quy_doi` chia trọng số cho các tag. |
+| `global_genre` | `share_pct_tb` là tỷ trọng trung bình trên tất cả người có tag, kể cả người có tỷ trọng 0 cho tag đang xét. Đọc cùng `so_user` để thấy có bao nhiêu người đóng góp. |
+| `genre_diversity` | Entropy Shannon cơ số 2 trên toàn bộ tag, kèm số tag và tỷ lệ tag đứng đầu (0–1). Entropy bằng 0 khi chỉ nghe một tag. |
+| `genre_by_hour`, `genre_by_weekday` | Tám tag đứng đầu toàn nhóm theo 24 giờ UTC hoặc bảy thứ UTC. Dashboard chuyển giữa lượt quy đổi và tỷ lệ trong tổng của tám tag ở từng hàng. Tỷ lệ để trống khi tổng hàng bằng 0. |
+| `genre_similarity` | Cosine trên toàn bộ phân bố tag. Mỗi cặp có tag chung xuất hiện một lần. Hai người đều có hồ sơ nhưng không có tag chung có cosine bằng 0 và được lược khỏi bảng. Các tag phổ biến có thể làm điểm cao. |
+| `genre_pairs` | Số sự kiện mang đồng thời hai tag khác nhau. Mỗi cạnh là một cặp tag không phân biệt thứ tự. |
+
+Dùng `?user_id=...` để lọc thứ hạng, độ đa dạng hoặc các cặp của một người. Với `genre_similarity`, thêm `&peer=...` để xem một cặp cụ thể. Tất cả các bảng hỗ trợ `run_id`, `offset` và `limit`. Worker tự xuất lại khi nâng từ Gold phiên bản 2 lên 3, kể cả khi Silver chưa đổi.
 
 Nếu muốn chạy API hoặc Dashboard trực tiếp bằng Python trên máy local:
 ```powershell
 pip install -r requirements/api.txt -r requirements/ui.txt
-python -m api
+python -m api --port 8001
 python -m streamlit run ui/app.py
 ```
 
@@ -130,7 +136,7 @@ batch/               Pipeline Batch: bronze (producer, consumer), silver (Delta 
                      datalake (MinIO client), scheduler (Celery Beat & Worker)
 stream/              Pipeline Speed: processing (Spark & lõi pipeline), storage (Redis, HBase),
                      producer (replay & legacy), metadata (legacy), bootstrap, tools
-api/                 HTTP Serving API chỉ đọc (kết nối MinIO Gold + Redis + HBase)
+api/                 Điểm khởi chạy API đọc kết quả Batch Gold từ MinIO
 ui/                  Giao diện Streamlit Dashboard (ui/app.py)
 docker/              Tập trung toàn bộ *.Dockerfile theo từng pipeline và các file docker/compose/*.yml
 requirements/        Khai báo thư viện tách theo dịch vụ (common, batch, gold, stream, api, ui, dev)
