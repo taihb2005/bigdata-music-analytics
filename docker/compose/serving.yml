@@ -25,7 +25,7 @@ services:
       - --hbase-host
       - hbase
     ports:
-      - "${HOST_BIND_IP:-127.0.0.1}:${API_PORT:-8001}:8000"
+      - "8001:8000"
     depends_on:
       minio:
         condition: service_started
@@ -52,7 +52,7 @@ services:
       MUSIC_API_URL: http://api:8000
       DASHBOARD_DEFAULT_VIEW: ${DASHBOARD_DEFAULT_VIEW:-}
     ports:
-      - "${HOST_BIND_IP:-127.0.0.1}:${DASHBOARD_PORT:-8501}:8501"
+      - "8501:8501"
     depends_on:
       - api
     restart: unless-stopped
