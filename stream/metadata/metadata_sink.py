@@ -37,7 +37,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--group-id", default="metadata-hbase-redis-sink-v1")
     parser.add_argument("--hbase-host", default=os.getenv("HBASE_HOST", "localhost"))
     parser.add_argument("--hbase-port", type=int, default=int(os.getenv("HBASE_THRIFT_PORT", "9090")))
-    parser.add_argument("--redis-url", default=os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+    parser.add_argument("--redis-url", default=os.getenv("REDIS_URL", "redis://localhost:6380/0"))
     parser.add_argument("--cache-ttl", type=int, default=86400)
     parser.add_argument("--failure-backoff", type=int, default=6 * 3600,
                         help="Giây chờ trước khi cho phép yêu cầu lại metadata đã thất bại")

@@ -4,6 +4,7 @@
   GET /users/<username>/analytics?top=10&recent=10   thống kê của user (Redis)
   GET /users/<username>/trend?n=20                   xu hướng N lượt nghe gần nhất (Redis)
   GET /users/<username>/events?limit=20              scrobble mới nhất (HBase)
+  GET /users/<username>/recommendations?k=10         gợi ý bài nghe tiếp, dựa vào bài vừa nghe (Redis)
   GET /global/top?kind=tracks|artists|albums&window=5m|15m|1h|6h|24h&k=10[&end=<epoch>]
 
 Không có `end` thì "bây giờ" là bucket mới nhất có dữ liệu (đúng khi replay dữ liệu cũ).
@@ -25,6 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from stream.common.ids import user_key
 from stream.processing.realtime_store import WINDOWS
+from stream.processing.recommend_store import recommend
 from stream.storage.redis_reader import read_global, read_user_analytics, read_user_trend
 
 
@@ -90,6 +92,12 @@ class AnalyticsReader:
                     self.redis, username,
                     top=_int_param(query, "top", 10, 1, 100), recent=_int_param(query, "recent", 10, 0, 50),
                 )
+            elif parts[2] == "recommendations":
+                data = recommend(
+                    self.redis, username,
+                    k=_int_param(query, "k", 10, 1, 50), anchors=_int_param(query, "anchors", 5, 1, 20),
+                    per_artist=_int_param(query, "per_artist", 2, 1, 10),
+                )
             elif parts[2] == "trend":
                 data = read_user_trend(self.redis, username, n=_int_param(query, "n", 20, 1, 50))
             elif parts[2] == "events":
@@ -146,7 +154,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--redis-url", default=os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+    parser.add_argument("--redis-url", default=os.getenv("REDIS_URL", "redis://localhost:6380/0"))
     parser.add_argument("--hbase-host", default=os.getenv("HBASE_HOST", "localhost"))
     parser.add_argument("--hbase-port", type=int, default=int(os.getenv("HBASE_THRIFT_PORT", "9090")))
     parser.add_argument("--hbase-pool-size", type=int, default=4)

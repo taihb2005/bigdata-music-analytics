@@ -10,13 +10,16 @@ include:
 
 # ==============================================================================
 services:
-  redis:
+  # Redis RIÊNG của speed (realtime view, khử trùng, cache). Redis `redis` của batch (Celery broker) khai báo
+  # trong batch/docker-compose.yml: tách ra để hàng đợi Celery đầy không làm speed lỗi ghi và ngược lại.
+  redis-speed:
     image: redis:8.2-alpine
-    container_name: redis
+    container_name: redis_speed
     restart: always
-    mem_limit: 700m
+    # Realtime view + trạng thái gợi ý (đồ thị nghe cùng nhau). Đổi bằng REDIS_SPEED_MAXMEMORY/MEM_LIMIT.
+    mem_limit: ${REDIS_SPEED_MEM_LIMIT:-1200m}
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_SPEED_HOST_PORT:-6380}:6379"
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Đặt REDIS_PASSWORD trong file .env}
     command:
@@ -24,7 +27,7 @@ services:
       - --requirepass
       - ${REDIS_PASSWORD}
       - --maxmemory
-      - 512mb
+      - ${REDIS_SPEED_MAXMEMORY:-1gb}
       - --maxmemory-policy
       - noeviction
       - --save
@@ -32,7 +35,7 @@ services:
       - --dir
       - /data
     volumes:
-      - redis_data:/data
+      - redis_speed_data:/data
     healthcheck:
       test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 5s
@@ -40,7 +43,6 @@ services:
       retries: 12
     networks:
       - data-net
-      - inter-net
 
   hbase:
     image: harisekhon/hbase:2.1
@@ -51,7 +53,7 @@ services:
     ports:
       - "127.0.0.1:16010:16010"
       - "127.0.0.1:9090:9090"
-      - "127.0.0.1:8080:8080"
+      # Không mở REST 8080 ra host: code chỉ dùng Thrift 9090, mà 8080 hay bị Apache/XAMPP/Tomcat chiếm.
     volumes:
       - hbase_data_v2:/hbase-data
       - hbase_zk:/tmp/hbase-root
@@ -76,6 +78,8 @@ services:
       - kafka:9094
       - --hbase-host
       - hbase
+    environment:
+      HBASE_EVENT_TTL_DAYS: ${HBASE_EVENT_TTL_DAYS:-30}
     depends_on:
       kafka:
         condition: service_healthy
@@ -99,7 +103,7 @@ services:
       - --bootstrap-servers
       - kafka:9094
       - --redis-url
-      - redis://redis:6379/0
+      - redis://redis-speed:6379/0
       - --statuses
       - A
       - --min-interval
@@ -111,7 +115,7 @@ services:
     volumes:
       - ./dataset/state:/app/dataset/state
     depends_on:
-      redis:
+      redis-speed:
         condition: service_healthy
       stream-init:
         condition: service_completed_successfully
@@ -136,28 +140,37 @@ services:
       - --packages
       - org.apache.spark:spark-sql-kafka-0-10_2.13:4.2.0
       - /opt/app/stream/processing/spark_speed_layer.py
+      # Hai nguồn Kafka:
+      #   - Topic thật events.bronze.lastfm: mặc định Kafka trong compose này; đặt SPEED_KAFKA_BOOTSTRAP trong
+      #     .env để đọc Kafka chung của nhóm (ví dụ 100.72.238.14:9092 qua Tailscale).
+      #   - Topic demo events.demo.lastfm: LUÔN là Kafka cục bộ (kafka:9094), nơi replay ghi vào.
+      # Đổi Kafka thì PHẢI đổi SPEED_CHECKPOINT, vì offset của hai Kafka khác nhau.
       - --bootstrap-servers
-      - kafka:9094
-      # Topic thật của producer batch + topic demo (replay, producer batch chế độ --demo).
+      - ${SPEED_KAFKA_BOOTSTRAP:-kafka:9094}
       - --topic
-      - events.bronze.lastfm,events.demo.lastfm
+      - events.bronze.lastfm
       - --starting-offsets
-      - earliest
+      - ${SPEED_STARTING_OFFSETS:-earliest}
+      - --demo-bootstrap-servers
+      - kafka:9094
+      - --demo-topic
+      - events.demo.lastfm
       - --max-offsets-per-trigger
-      - "2000"
+      - "${SPEED_MAX_OFFSETS_PER_TRIGGER:-2000}"
       - --hbase-host
       - hbase
       - --redis-url
-      - redis://redis:6379/0
+      - redis://redis-speed:6379/0
       - --checkpoint
-      - /opt/app/dataset/state/spark-speed-layer-v5
+      - /opt/app/dataset/state/${SPEED_CHECKPOINT:-spark-speed-layer-v8}
     volumes:
       - .:/opt/app
     environment:
       PYTHONPATH: /opt/app
       REDIS_PASSWORD: ${REDIS_PASSWORD}
+      HBASE_EVENT_TTL_DAYS: ${HBASE_EVENT_TTL_DAYS:-30}
     depends_on:
-      redis:
+      redis-speed:
         condition: service_healthy
       stream-init:
         condition: service_completed_successfully
@@ -169,7 +182,10 @@ services:
     networks:
       - data-net
 
+  # Metadata worker/sink: chỉ cần cho event định dạng cũ (scrobble-producer). Message batch đã kèm metadata,
+  # nên mặc định không chạy: docker compose --profile legacy up -d metadata-worker metadata-sink
   metadata-worker:
+    profiles: ["legacy"]
     build:
       context: .
       dockerfile: docker/python-stream/Dockerfile
@@ -178,7 +194,7 @@ services:
       - python
       - stream/metadata/metadata_worker.py
       - --redis-url
-      - redis://redis:6379/0
+      - redis://redis-speed:6379/0
       - --max-poll-interval-ms
       - "1200000"
       - --bootstrap-servers
@@ -191,7 +207,7 @@ services:
     env_file:
       - .env
     depends_on:
-      redis:
+      redis-speed:
         condition: service_healthy
       stream-init:
         condition: service_completed_successfully
@@ -201,6 +217,7 @@ services:
       - data-net
 
   metadata-sink:
+    profiles: ["legacy"]
     build:
       context: .
       dockerfile: docker/python-stream/Dockerfile
@@ -213,11 +230,11 @@ services:
       - --hbase-host
       - hbase
       - --redis-url
-      - redis://redis:6379/0
+      - redis://redis-speed:6379/0
     env_file:
       - .env
     depends_on:
-      redis:
+      redis-speed:
         condition: service_healthy
       stream-init:
         condition: service_completed_successfully
@@ -235,7 +252,7 @@ services:
       - python
       - stream/api/server.py
       - --redis-url
-      - redis://redis:6379/0
+      - redis://redis-speed:6379/0
       - --hbase-host
       - hbase
     ports:
@@ -243,7 +260,7 @@ services:
     env_file:
       - .env
     depends_on:
-      redis:
+      redis-speed:
         condition: service_healthy
       stream-init:
         condition: service_completed_successfully
@@ -274,6 +291,71 @@ services:
       - ${REPLAY_RATE:-50}
     volumes:
       - ./dataset/sample:/app/dataset/sample:ro
+      - ./data/producer/runs:/app/runs:ro
+      - ./data/replay:/app/replay:ro
+    depends_on:
+      stream-init:
+        condition: service_completed_successfully
+    restart: "no"
+    networks:
+      - data-net
+
+  # Demo thời gian thực bằng dữ liệu THẬT: phát lại các lần chạy producer batch đã lưu (data/producer/runs/),
+  # dời thời điểm về hiện tại. Producer lấy theo giờ nên dữ liệu thật tới speed trễ 1–2 giờ; replay cho thấy
+  # speed xử lý trong ~10 giây. Ghi vào events.demo.lastfm nên không lẫn vào Bronze.
+  #   docker compose --profile replay run --rm replay-real
+  #   Đổi tốc độ: đặt REPLAY_RATE trên máy host (compose thay biến trong command lúc đọc file, `-e` không có
+  #   tác dụng). PowerShell: $env:REPLAY_RATE=20; docker compose --profile replay run --rm replay-real
+  replay-real:
+    profiles: ["replay"]
+    build:
+      context: .
+      dockerfile: docker/python-stream/Dockerfile
+    command:
+      - python
+      - stream/producer/replay_scrobbles.py
+      - --bootstrap-servers
+      - kafka:9094
+      - --topic
+      - events.demo.lastfm
+      - --file
+      - /app/runs
+      - --shift-to-now
+      - --rate
+      - ${REPLAY_RATE:-5}
+    volumes:
+      - ./data/producer/runs:/app/runs:ro
+    depends_on:
+      stream-init:
+        condition: service_completed_successfully
+    restart: "no"
+    networks:
+      - data-net
+
+  # Nạp LỊCH SỬ từ Bronze của MinIO chung vào realtime view (thời gian thật, không dời):
+  #   python -m stream.tools.fetch_bronze          (tải về data/replay/bronze_team.jsonl, chỉ đọc MinIO)
+  #   docker compose --profile replay run --rm replay-bronze
+  # Ghi vào events.demo.lastfm của Kafka cục bộ; khử trùng theo event_id nên chạy lại không đếm dôi.
+  replay-bronze:
+    profiles: ["replay"]
+    build:
+      context: .
+      dockerfile: docker/python-stream/Dockerfile
+    command:
+      - python
+      - stream/producer/replay_scrobbles.py
+      - --bootstrap-servers
+      - kafka:9094
+      - --topic
+      - events.demo.lastfm
+      - --file
+      - /app/replay/bronze_team.jsonl
+      - --source
+      - ""
+      - --rate
+      - ${REPLAY_RATE:-0}
+    volumes:
+      - ./data/replay:/app/replay:ro
     depends_on:
       stream-init:
         condition: service_completed_successfully
@@ -284,7 +366,7 @@ services:
 volumes:
   hbase_data_v2:
   hbase_zk:
-  redis_data:
+  redis_speed_data:
 
 networks:
   data-net:

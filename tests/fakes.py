@@ -98,6 +98,23 @@ class FakeRedis:
             if not gt or member not in bucket or score > bucket[member]:
                 bucket[member] = score
 
+    def zrangebyscore(self, key, low, high, withscores=False):
+        items = sorted(((m, s) for m, s in self.zsets.get(key, {}).items() if float(low) <= s <= float(high)),
+                       key=lambda kv: (kv[1], kv[0]))
+        return items if withscores else [m for m, _ in items]
+
+    def zremrangebyrank(self, key, start, end):
+        """Xóa theo thứ hạng TĂNG dần (như Redis); chỉ số âm tính từ cuối."""
+        items = sorted(self.zsets.get(key, {}).items(), key=lambda kv: (kv[1], kv[0]))
+        n = len(items)
+        start, end = (start + n if start < 0 else start), (end + n if end < 0 else end)
+        if n == 0 or start > end or start >= n or end < 0:
+            return 0
+        drop = items[max(0, start):min(n - 1, end) + 1]
+        for member, _ in drop:
+            del self.zsets[key][member]
+        return len(drop)
+
     def zscore(self, key, member):
         return self.zsets.get(key, {}).get(member)
 

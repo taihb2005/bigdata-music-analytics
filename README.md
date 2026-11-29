@@ -17,7 +17,7 @@ Last.fm ── producer batch (Celery, mỗi giờ) ──► Kafka events.bronz
                                                API HTTP (đọc Redis + HBase)
 ```
 
-Message của producer batch đã kèm metadata (thời lượng bài, tag), nên speed **không gọi Last.fm** cho chúng. Metadata worker/sink chỉ còn phục vụ event định dạng cũ.
+Message của producer batch đã kèm metadata (thời lượng bài, tag), nên speed **không gọi Last.fm** cho chúng. Metadata worker/sink chỉ còn phục vụ event định dạng cũ nên mặc định không chạy (profile `legacy`).
 
 Chi tiết từng bước: `docs/stream-flow.md`. Các thay đổi so với bản trước: `docs/CHANGES.md`.
 
@@ -29,14 +29,15 @@ docker compose up -d --build
 docker compose logs -f celery-worker spark-speed-layer
 ```
 
-Redis lấy mật khẩu từ `.env` nên **không còn file `redis.conf` phải tạo tay**. Máy cần khoảng 8 GB RAM trống cho Docker (giới hạn trong compose: HBase 2 GB, Spark 3 GB, Redis 0,7 GB; Kafka và MinIO chưa đặt giới hạn).
+Redis lấy mật khẩu từ `.env` nên **không còn file `redis.conf` phải tạo tay**. Máy cần khoảng 8 GB RAM trống cho Docker (giới hạn trong compose: HBase 2 GB, Spark 3 GB, Redis của speed 0,7 GB; Kafka và MinIO chưa đặt giới hạn).
 
 | Dịch vụ | Cổng | Nghe ở |
 |---|---|---|
 | Kafka | 9092 | **mọi địa chỉ** (`docker/kafka.yml`) |
 | MinIO API, Console | 9000, 9001 | **mọi địa chỉ** (`batch/docker-compose.yml`) |
-| Redis | 6379 (cần mật khẩu) | **mọi địa chỉ** (khai báo trong `batch/docker-compose.yml`) và `127.0.0.1` |
-| HBase Master, Thrift, REST | 16010, 9090, 8080 | `127.0.0.1` |
+| Redis của speed (`redis-speed`) | 6380 (`REDIS_SPEED_HOST_PORT`, cần mật khẩu) | `127.0.0.1` |
+| Redis của batch (`redis`, Celery) | 6379 (`REDIS_HOST_PORT`, cần mật khẩu) | `127.0.0.1` |
+| HBase Master, Thrift | 16010, 9090 | `127.0.0.1` |
 | API | 8001 (host) → 8000 (container) | `127.0.0.1` |
 
 Kafka, HBase Thrift và API không có xác thực. Kafka, MinIO và Redis đang mở ra mọi địa chỉ của máy, nên nếu máy nối mạng chung (wifi trường, quán cà phê) thì người khác có thể truy cập. Nên đổi về `127.0.0.1` (vấn đề 7 ở mục 6 của `docs/architecture.md`).
@@ -58,13 +59,60 @@ Producer chính là **producer batch** (`batch/bronze/producer/`, hướng dẫn
 python stream/producer/produce_scrobbles.py --once --statuses A --limit 50   # chạy thử trên máy
 ```
 
+## Gợi ý bài nghe tiếp (thời gian thực)
+
+```bash
+curl "localhost:8001/users/<username>/recommendations?k=10"     # tùy chọn: anchors=5, per_artist=2
+```
+
+Speed gợi ý dựa vào **những bài user vừa nghe** (`stream/processing/recommend_store.py`). ALS/BPR do batch train trên toàn bộ lịch sử; phần của speed là thành phần thời gian thực:
+
+- **Đồ thị "nghe cùng nhau"**, cập nhật ở mỗi micro-batch: hai bài cùng một user nghe cách nhau ≤ 30 phút (theo lúc nghe, nên event lệch thứ tự vẫn ghép đúng) được cộng một điểm. Mỗi bài giữ tối đa 50 láng giềng, mọi khóa có TTL 30 ngày.
+- **Điểm** = 1.0·nghe-cùng + 0.3·cùng-nghệ-sĩ + 0.1·thịnh-hành-24h (+ 1.0·điểm BPR/ALS khi batch xuất item factors), mỗi nguồn chuẩn hóa về [0, 1]; bài nghe gần nhất nặng ký nhất (bài trước đó ×0.5, rồi ×0.25...).
+- Bỏ bài user vừa nghe, tối đa 2 bài mỗi nghệ sĩ, mỗi gợi ý kèm lý do (`reason`). User chưa có lịch sử thì trả bài đang thịnh hành.
+- Khóa bài hát là `track_id` chung (`stream/common/ids.py`), khớp với batch, để ghép điểm BPR/ALS sau này.
+
+Dữ liệu đã xử lý trước khi có phần gợi ý thì nạp bù (khử trùng theo `event_id`, chạy lại không đếm dôi):
+
+```bash
+python -m stream.tools.backfill_recs --file data/replay/bronze_team.jsonl --file data/producer/runs
+```
+
+## Đọc Kafka chung của nhóm (qua Tailscale)
+
+Mặc định speed đọc Kafka trong compose này (`kafka:9094`). Muốn đọc Kafka chung, nơi producer batch của nhóm ghi vào, đặt trong `.env`:
+
+```bash
+SPEED_KAFKA_BOOTSTRAP=100.72.238.14:9092      # máy chạy Kafka chung, cần Tailscale
+SPEED_CHECKPOINT=spark-speed-layer-v7-team    # BẮT BUỘC đổi khi đổi Kafka: offset hai Kafka khác nhau
+SPEED_MAX_OFFSETS_PER_TRIGGER=10000           # đọc bù nhanh hơn (mặc định 2000)
+```
+
+Rồi tạo lại riêng Spark: `docker compose up -d --no-deps spark-speed-layer`. Replay (`replay`, `replay-real`) cũng ghi vào Kafka này, vào topic `events.demo.lastfm` mà batch consumer không đọc.
+
+Khi đọc Kafka chung thì **tắt producer trên máy mình** (`docker compose stop celery-beat celery-worker`): hai máy cùng chạy producer với cùng API key Last.fm sẽ gọi trùng và dễ bị lỗi 29. Lần `docker compose up -d` sau sẽ bật lại hai service này, nhớ dừng lại.
+
+## Demo thời gian thực bằng dữ liệu thật
+
+Producer batch lấy dữ liệu theo giờ, nên lượt nghe thật tới speed trễ 1–2 giờ (`docs/architecture.md`, mục 6 vấn đề 3). Để demo, phát lại **các lần chạy thật** mà producer đã lưu ở `data/producer/runs/`, với thời điểm dời về hiện tại:
+
+```powershell
+docker compose --profile replay run --rm replay-real                          # 5 event/giây
+$env:REPLAY_RATE=20; docker compose --profile replay run --rm replay-real     # đổi tốc độ (đặt trên máy host, -e không có tác dụng)
+```
+
+- Bài, nghệ sĩ, thời lượng, tag là dữ liệu thật; chỉ thời điểm nghe được dời (giữ khoảng cách giữa các lượt nghe), và `event_id` được tính lại theo công thức của producer.
+- Các lần chạy chồng nhau được khử trùng theo `event_id` rồi phát theo thứ tự thời gian. Ghi vào `events.demo.lastfm`, nên không lẫn vào Bronze.
+- Trong lúc phát, mở `/global/top?kind=tracks&window=5m` và `/users/<username>/analytics` để thấy số liệu đổi sau khoảng 10 giây (một micro-batch).
+- Báo cáo nên ghi: speed xử lý trong khoảng 10 giây kể từ khi message vào Kafka; độ trễ đầu-cuối hiện do chu kỳ một giờ của producer quyết định; demo dùng replay dữ liệu thật với thời gian dời về hiện tại.
+
 ## Replay để demo và đo tải
 
-Poll thật chỉ cho khoảng 1 event/giây hoặc ít hơn, không đủ để đo thông lượng. Dùng dữ liệu giả đúng định dạng thật:
+Poll thật chỉ cho khoảng 1 event/giây hoặc ít hơn, không đủ để đo thông lượng. Dùng dữ liệu giả theo đúng schema "1.0" của producer batch (`source = demo`, kèm thời lượng bài và tag, `event_id` cùng công thức với producer):
 
 ```bash
 python -m stream.tools.gen_sample_events --users 30 --events 3000 --days 14
-docker compose --profile replay run --rm -e REPLAY_RATE=200 replay
+REPLAY_RATE=200 docker compose --profile replay run --rm replay   # PowerShell: $env:REPLAY_RATE=200; docker compose ...
 # Muốn top "5 phút / 1 giờ gần nhất" như đang chạy thật: dời cả log về hiện tại
 docker compose --profile replay run --rm replay python stream/producer/replay_scrobbles.py   --bootstrap-servers kafka:9094 --file /app/dataset/sample/scrobbles.jsonl --rate 200 --shift-to-now
 ```
@@ -114,7 +162,7 @@ Top album toàn cục cần chạy phiên bản API và Spark mới; dữ liệu
 stream/common/       bronze_event (đọc message batch), ids, fact_listen, giới hạn tốc độ, client Last.fm, yêu cầu metadata
 stream/producer/     replay (replay_scrobbles); produce_scrobbles là producer cũ, ngừng dùng
 stream/processing/   pipeline (lõi), realtime_store (Redis), spark_speed_layer (đọc Kafka)
-stream/metadata/     worker (gọi getInfo) và sink (ghi HBase, Redis)
+stream/metadata/     worker (gọi getInfo) và sink (ghi HBase, Redis); chỉ cho event định dạng cũ, profile legacy
 stream/storage/      hbase_store, redis_reader, redis_utils
 stream/api/          API HTTP chỉ đọc
 stream/tools/        gen_sample_events, show_user_analytics
@@ -128,8 +176,8 @@ tests/               test_bronze_event.py (message batch), test_pipeline.py, tes
 ```bash
 pip install -r batch/requirements.txt                     # test của batch cần celery, jsonschema, minio, ...
 python -m unittest discover -s tests -t .                 # không cần Docker; test Spark tự bỏ qua nếu thiếu pyspark
-docker compose up -d redis
-python -m unittest tests.test_integration_redis -v        # chạy CHÍNH đoạn Lua trên Redis thật (db 15, bị xóa sạch)
+docker compose up -d redis-speed
+python -m unittest tests.test_integration_redis -v        # chạy CHÍNH đoạn Lua trên Redis thật (localhost:6380 db 15, bị xóa sạch)
 ```
 
 Không có Redis thì `test_integration_redis` tự bỏ qua.
@@ -143,7 +191,11 @@ Không có Redis thì `test_integration_redis` tự bỏ qua.
 
 ## Nâng cấp từ bản cũ
 
-- Checkpoint Spark mới là `spark-speed-layer-v5` (đổi topic sang `events.bronze.lastfm`, `events.demo.lastfm`). Checkpoint `v4` thuộc topic `scrobble.raw`, không dùng nữa.
+- Speed dùng Redis riêng `redis-speed` (volume `redis_speed_data`, cổng host 6380); Redis `redis` chỉ còn cho Celery của batch. Redis mới bắt đầu trống, nên checkpoint Spark đổi sang `spark-speed-layer-v6`: Spark đọc lại Kafka từ đầu để dựng lại realtime view (HBase ghi lại cùng row key, không sinh trùng). Khóa `analytics:v2:*` cũ trong Redis của batch không còn được đọc; không cần thì xóa tay.
+- `metadata-worker` và `metadata-sink` chuyển sang profile `legacy`. Container cũ còn chạy thì gỡ: `docker compose --profile legacy rm -sf metadata-worker metadata-sink`.
+- HBase: các bảng `fact_listen`, `music_scrobble_events`, `music_late_events`, `music_user_metrics_realtime` có TTL `HBASE_EVENT_TTL_DAYS` (mặc định 30 ngày). Bảng tạo mới tự có TTL; bảng đã có từ trước thì `stream-init` in ra lệnh `alter` để chạy một lần trong `hbase shell`.
+- `gen_sample_events` sinh message schema "1.0" của batch; file `dataset/sample/scrobbles.jsonl` cũ (định dạng cũ) vẫn replay được, nên sinh lại để demo giống dữ liệu thật.
+- (Bản trước) checkpoint `spark-speed-layer-v5` đổi topic sang `events.bronze.lastfm`, `events.demo.lastfm`. Checkpoint `v4` thuộc topic `scrobble.raw`, không dùng nữa.
 - Replay ghi vào `events.demo.lastfm` thay cho `scrobble.raw`.
 
 - Xóa khóa Redis cũ `analytics:user:*` (khóa mới có tiền tố `analytics:v2`, thành viên top đã đổi sang `nghệ sĩ - tên`).

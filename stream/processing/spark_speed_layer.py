@@ -45,6 +45,15 @@ def parse_args() -> argparse.Namespace:
                         help=f"một hoặc nhiều topic, cách nhau bằng dấu phẩy (vd: {BRONZE_TOPIC},{DEMO_TOPIC})")
     parser.add_argument("--metadata-request-topic", default="metadata.request")
     parser.add_argument("--starting-offsets", choices=["earliest", "latest"], default="earliest")
+    # Nguồn thứ hai (tùy chọn): topic demo trên một Kafka KHÁC, ví dụ Kafka cục bộ để replay, trong khi
+    # --bootstrap-servers là Kafka chung của nhóm (đọc dữ liệu thật qua Tailscale). Bỏ trống = chỉ một nguồn.
+    parser.add_argument("--demo-bootstrap-servers", default="",
+                        help="Kafka của topic demo nếu khác --bootstrap-servers (rỗng = không đọc nguồn thứ hai)")
+    parser.add_argument("--demo-topic", default=DEMO_TOPIC)
+    parser.add_argument("--demo-starting-offsets", choices=["earliest", "latest"], default="earliest")
+    # Thời gian chờ của Kafka client trong Spark; mặc định của Kafka (30s/60s) quá ngắn khi Kafka ở xa.
+    parser.add_argument("--kafka-request-timeout-ms", type=int, default=120000)
+    parser.add_argument("--kafka-api-timeout-ms", type=int, default=300000)
     parser.add_argument("--max-offsets-per-trigger", type=int, default=2000)
     parser.add_argument("--late-after-seconds", type=int, default=1800,
                         help="Message batch: tính từ trigger_time (cửa sổ đóng); event cũ: tính từ lúc nghe")
@@ -52,11 +61,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         # v5: đổi topic sang events.bronze.lastfm, không dùng lại offset của scrobble.raw.
-        default=str(PROJECT_ROOT / "dataset" / "state" / "spark-speed-layer-v5"),
+        # v6: Redis riêng (redis-speed) bắt đầu trống, nên đọc lại Kafka từ đầu để dựng lại realtime view
+        # (HBase ghi lại cùng row key nên không sinh dòng trùng).
+        # v8: tách topic thật và topic demo thành hai nguồn Kafka (có thể ở hai cluster khác nhau); số nguồn
+        # đổi nên không dùng lại checkpoint v6/v7.
+        default=str(PROJECT_ROOT / "dataset" / "state" / "spark-speed-layer-v8"),
     )
     parser.add_argument("--hbase-host", default=os.getenv("HBASE_HOST", "localhost"))
     parser.add_argument("--hbase-port", type=int, default=int(os.getenv("HBASE_THRIFT_PORT", "9090")))
-    parser.add_argument("--redis-url", default=os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+    parser.add_argument("--redis-url", default=os.getenv("REDIS_URL", "redis://localhost:6380/0"))
     parser.add_argument("--recent-limit", type=int, default=50)
     parser.add_argument("--dedupe-days", type=int, default=7, help="TTL khóa khử trùng (ngày)")
     parser.add_argument("--daily-ttl-days", type=int, default=30, help="TTL thống kê theo ngày (ngày)")
@@ -112,26 +125,54 @@ def topic_list(value: str) -> list[str]:
     return [name.strip() for name in str(value).split(",") if name.strip()]
 
 
+def kafka_sources(args) -> list[tuple[str, list[str], str]]:
+    """Các nguồn Kafka Spark đọc: (bootstrap, topics, startingOffsets)."""
+    sources = [(args.bootstrap_servers, topic_list(args.topic), args.starting_offsets)]
+    demo_bootstrap = (getattr(args, "demo_bootstrap_servers", "") or "").strip()
+    if demo_bootstrap:
+        demo_topics = [t for t in topic_list(args.demo_topic) if t not in sources[0][1]]
+        if demo_topics:
+            sources.append((demo_bootstrap, demo_topics, args.demo_starting_offsets))
+    return sources
+
+
 def guard_checkpoint(args) -> None:
     """Dừng nếu checkpoint không khớp topic hiện tại, thay vì lặng lẽ bỏ qua message."""
     if args.allow_offset_regression:
         return
-    checks = [(topic, checkpoint_offsets(args.checkpoint, topic)) for topic in topic_list(args.topic)]
+    for bootstrap, topics, _ in kafka_sources(args):
+        _guard_source(args.checkpoint, bootstrap, topics)
+
+
+def _guard_source(checkpoint: str, bootstrap: str, topics: list[str]) -> None:
+    checks = [(topic, checkpoint_offsets(checkpoint, topic)) for topic in topics]
     checks = [(topic, saved) for topic, saved in checks if saved]
     if not checks:
         return
     from kafka import KafkaConsumer, TopicPartition
+    from kafka.errors import KafkaError
 
-    consumer = KafkaConsumer(bootstrap_servers=args.bootstrap_servers)
+    # Kafka ở xa (Tailscale, đi qua relay) có lúc trả lời rất chậm. Đây chỉ là kiểm tra an toàn, nên không
+    # trả lời kịp thì cảnh báo rồi chạy tiếp, thay vì làm Spark dừng sau 5 phút chờ.
+    try:
+        consumer = KafkaConsumer(bootstrap_servers=bootstrap, request_timeout_ms=30000,
+                                 api_version_auto_timeout_ms=15000)
+    except KafkaError as exc:
+        print(f"CẢNH BÁO: bỏ qua kiểm tra checkpoint, không kết nối được Kafka: {exc}", flush=True)
+        return
     try:
         for topic, saved in checks:
-            partitions = [TopicPartition(topic, p) for p in (consumer.partitions_for_topic(topic) or [])]
-            end = {tp.partition: offset for tp, offset in consumer.end_offsets(partitions).items()}
+            try:
+                partitions = [TopicPartition(topic, p) for p in (consumer.partitions_for_topic(topic) or [])]
+                end = {tp.partition: offset for tp, offset in consumer.end_offsets(partitions).items()}
+            except KafkaError as exc:
+                print(f"CẢNH BÁO: bỏ qua kiểm tra checkpoint của {topic}, Kafka trả lời chậm: {exc}", flush=True)
+                continue
             regressions = find_offset_regressions(saved, end)
             if regressions:
                 detail = ", ".join(f"p{p}: checkpoint {c} > kafka {k}" for p, c, k in regressions)
                 raise SystemExit(
-                    f"Checkpoint {args.checkpoint} đi trước topic {topic} ({detail}). Topic đã bị tạo lại nên "
+                    f"Checkpoint {checkpoint} đi trước topic {topic} ({detail}). Topic đã bị tạo lại nên "
                     "Spark sẽ bỏ qua message mới. Dùng --checkpoint mới (hoặc đổi tên thư mục checkpoint cũ) "
                     "rồi chạy lại."
                 )
@@ -231,16 +272,26 @@ def main() -> None:
 
     spark = SparkSession.builder.appName("lastfm-speed-layer").getOrCreate()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
-    reader = (
-        spark.readStream.format("kafka")
-        .option("kafka.bootstrap.servers", args.bootstrap_servers)
-        .option("subscribe", ",".join(topic_list(args.topic)))
-        .option("startingOffsets", args.starting_offsets)
-        .option("failOnDataLoss", "true")
-    )
-    if args.max_offsets_per_trigger > 0:
-        reader = reader.option("maxOffsetsPerTrigger", args.max_offsets_per_trigger)
-    kafka = reader.load()
+    def kafka_stream(bootstrap: str, topics: list[str], starting_offsets: str):
+        reader = (
+            spark.readStream.format("kafka")
+            .option("kafka.bootstrap.servers", bootstrap)
+            .option("subscribe", ",".join(topics))
+            .option("startingOffsets", starting_offsets)
+            .option("failOnDataLoss", "true")
+            .option("kafka.request.timeout.ms", str(args.kafka_request_timeout_ms))
+            .option("kafka.default.api.timeout.ms", str(args.kafka_api_timeout_ms))
+        )
+        if args.max_offsets_per_trigger > 0:
+            reader = reader.option("maxOffsetsPerTrigger", args.max_offsets_per_trigger)
+        return reader.load()
+
+    sources = kafka_sources(args)
+    for bootstrap, topics, starting in sources:
+        print(f"Nguồn Kafka: {bootstrap} topic={','.join(topics)} startingOffsets={starting}", flush=True)
+    kafka = kafka_stream(*sources[0])
+    for source in sources[1:]:
+        kafka = kafka.unionByName(kafka_stream(*source))
     parsed = (
         kafka.select(
             from_json(col("value").cast("string"), event_schema).alias("event"),
@@ -261,11 +312,18 @@ def main() -> None:
     )
 
     def process_batch(batch_df, batch_id: int) -> None:
-        """Ghi một micro-batch vào HBase/Redis và yêu cầu metadata còn thiếu."""
-        if batch_df.isEmpty():
-            return
+        """Ghi một micro-batch vào HBase/Redis và yêu cầu metadata còn thiếu.
+
+        Không gọi batch_df.isEmpty(): với nguồn Kafka, lệnh đó chạy thêm một job đọc Kafka, nên mỗi
+        micro-batch bị đọc hai lần (rất chậm khi Kafka ở xa, ví dụ qua Tailscale). Partition rỗng tự bỏ qua.
+        """
 
         def process_partition(rows) -> None:
+            # Đọc hết dòng của partition TRƯỚC khi mở kết nối: đọc Kafka ở xa có thể mất vài phút, trong lúc đó
+            # kết nối HBase Thrift/Redis mở sẵn sẽ bị server đóng vì nhàn rỗi ("TSocket read 0 bytes").
+            events = [row.asDict(recursive=True) for row in rows]
+            if not events:
+                return
             store = HBaseStore(args.hbase_host, args.hbase_port)
             redis_client = Redis.from_url(
                 args.redis_url, password=redis_password(), decode_responses=True
@@ -283,7 +341,7 @@ def main() -> None:
 
             try:
                 stats = process_events(
-                    (row.asDict(recursive=True) for row in rows),
+                    events,
                     store,
                     redis_client,
                     update_realtime,
