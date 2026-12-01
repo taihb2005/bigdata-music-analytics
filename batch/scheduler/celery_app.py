@@ -47,6 +47,7 @@ app.conf.update(
     task_routes={
         "batch.bronze.producer.*": {"queue": INGESTION_QUEUE},
         "batch.silver.run_hourly_cleaning": {"queue": SILVER_QUEUE},
+        "batch.recommendation.train_models": {"queue": SILVER_QUEUE},
     },
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
@@ -68,6 +69,11 @@ app.conf.update(
             # Evaluate the current UTC hour when Beat fires (:30 -> cleans previous hour Bronze data
             # on dedicated SILVER_QUEUE in parallel with any ongoing crawl).
             "kwargs": {"trigger_time": BeatLazyFunc(current_hour)},
+            "options": {"queue": SILVER_QUEUE},
+        },
+        "daily-recommendation-models": {
+            "task": "batch.recommendation.train_models",
+            "schedule": crontab(hour=2, minute=0),
             "options": {"queue": SILVER_QUEUE},
         },
     },

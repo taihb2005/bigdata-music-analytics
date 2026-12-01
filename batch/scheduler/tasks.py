@@ -184,3 +184,73 @@ def run_hourly_cleaning(self, trigger_time=None):
     result["target_window_start"] = window_start
     result["target_window_end"] = window_end
     return result
+
+
+@app.task(name="batch.recommendation.train_models", bind=True,
+          autoretry_for=(Exception,), retry_backoff=True, retry_backoff_max=600,
+          retry_jitter=True, retry_kwargs={"max_retries": 3},
+          acks_late=True, reject_on_worker_lost=True)
+def train_recommendation_models(self, models=None, top_n=None):
+    """Train ALS/BPR from Silver MinIO, publish Gold artifacts, and refresh speed Redis."""
+    import time
+    import tempfile
+    from pathlib import Path
+
+    from batch.common.config import MinioConfig
+    from batch.datalake.storage import MinioStorageClient
+    from batch.gold.recommendation.interactions import (
+        build_interaction_matrix,
+        read_silver_rows_from_minio,
+    )
+    from batch.gold.recommendation.trainer import train_model, write_artifact
+
+    model_names = tuple(models or ("als", "bpr"))
+    limit = int(top_n or os.getenv("RECOMMENDATION_TOP_N", "50"))
+    minio = MinioConfig.from_env()
+    storage = MinioStorageClient(
+        endpoint=minio.endpoint, access_key=minio.access_key,
+        secret_key=minio.secret_key, secure=minio.secure,
+    )
+    silver_bucket = os.getenv("MINIO_SILVER_BUCKET", "silver")
+    silver_root = os.getenv("MINIO_SILVER_PREFIX", "").strip("/")
+    silver_prefix = os.getenv(
+        "MINIO_RECOMMENDATION_PREFIX",
+        f"{silver_root + '/' if silver_root else ''}fact_listen",
+    )
+    gold_bucket = os.getenv("MINIO_GOLD_BUCKET", "gold")
+    gold_prefix = os.getenv("MINIO_GOLD_PREFIX", "recommendation").strip("/")
+    rows = read_silver_rows_from_minio(storage, bucket=silver_bucket, prefix=silver_prefix)
+    matrix = build_interaction_matrix(rows, weight_mode=os.getenv("RECOMMENDATION_WEIGHT_MODE", "log1p"))
+    if not matrix.num_users or not matrix.num_items:
+        raise ValueError("Silver chưa có interaction hợp lệ để train recommendation")
+
+    from redis import Redis
+    from stream.processing.model_scores import store_model_scores
+
+    redis_url = os.getenv("SPEED_REDIS_URL", "redis://redis-speed:6379/0")
+    redis_client = Redis.from_url(redis_url, password=os.getenv("REDIS_PASSWORD"), decode_responses=True)
+    redis_client.ping()
+    storage.ensure_bucket(gold_bucket)
+    summaries = []
+    with tempfile.TemporaryDirectory(prefix="recommendation-gold-") as temp_dir:
+        for model_name in model_names:
+            iterations = int(os.getenv(
+                "RECOMMENDATION_ITERATIONS",
+                "100" if model_name == "bpr" else "20",
+            ))
+            _, output_rows = train_model(
+                matrix, model_name=model_name, factors=int(os.getenv("RECOMMENDATION_FACTORS", "64")),
+                iterations=iterations, top_n=limit,
+                num_threads=int(os.getenv("RECOMMENDATION_THREADS", "4")),
+            )
+            model_dir = Path(temp_dir) / model_name
+            write_artifact(output_rows, model_dir, model_name=model_name, interactions=matrix)
+            run_prefix = f"{gold_prefix}/{model_name}/{int(time.time())}"
+            uploaded = []
+            for path in model_dir.iterdir():
+                object_name = f"{run_prefix}/{path.name}"
+                storage.upload_file(gold_bucket, object_name, path, content_type="application/octet-stream")
+                uploaded.append(object_name)
+            store_model_scores(redis_client, output_rows, model=model_name)
+            summaries.append({"model": model_name, "rows": len(output_rows), "objects": uploaded})
+    return {"users": matrix.num_users, "items": matrix.num_items, "models": summaries}

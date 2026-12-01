@@ -23,6 +23,7 @@ from typing import Any
 
 from stream.common.ids import make_artist_id, make_track_id, normalize_text, user_key
 from stream.processing.realtime_store import PREFIX
+from stream.processing.model_scores import load_blended_model_scores, load_model_scores
 
 REC = f"{PREFIX}:rec"
 CO_WINDOW_SECONDS = 30 * 60
@@ -156,6 +157,8 @@ def recommend(
     per_artist: int = 2,
     factor_scores: dict[str, float] | None = None,
     weights: dict[str, float] | None = None,
+    rerank_model: str | None = "bpr",
+    rerank_weight: float = 0.7,
 ) -> dict[str, Any]:
     """Top-k bài gợi ý cho user, kèm lý do. Không có lịch sử thì trả bài đang thịnh hành.
 
@@ -165,6 +168,8 @@ def recommend(
     (khóa co, artist, pop, factor), dùng khi đánh giá từng nguồn riêng (stream/tools/evaluate_recs.py).
     """
     w = {**DEFAULT_WEIGHTS, **(weights or {})}
+    if factor_scores is None:
+        factor_scores = load_blended_model_scores(client, username)
     session = client.zrevrange(session_key(username), 0, SESSION_MAX - 1, withscores=True)
     heard = {member for member, _ in session}
     anchor_ids = [member for member, _ in session[:anchors]]
@@ -197,10 +202,34 @@ def recommend(
         add(other, w["pop"] * score, "trending", "đang được nghe nhiều trong 24 giờ qua")
 
     ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
-    candidate_info = _track_info(client, [track_id for track_id, _ in ranked[: max(k * 5, 50)]])
+    candidate_limit = max(k * 5, 50)
+    candidate_ranked = ranked[:candidate_limit]
+    model_scores: dict[str, float] = {}
+    if rerank_model:
+        rerank_model = rerank_model.lower()
+        if rerank_model not in {"als", "bpr"}:
+            raise ValueError("rerank_model phải là 'als', 'bpr' hoặc None")
+        model_scores = load_model_scores(client, username, model=rerank_model, limit=candidate_limit)
+        realtime_scores = dict(candidate_ranked)
+        # Include model-only candidates so a strong offline recommendation is not lost
+        # merely because it was not present in the realtime graph.
+        candidate_ids = set(realtime_scores) | set(model_scores)
+        realtime_norm = dict(_normalized(list(realtime_scores.items())))
+        model_norm = dict(_normalized(list(model_scores.items())))
+        weight = min(1.0, max(0.0, float(rerank_weight)))
+        candidate_ranked = [
+            (
+                track_id,
+                (1.0 - weight) * realtime_norm.get(track_id, 0.0)
+                + weight * model_norm.get(track_id, 0.0),
+            )
+            for track_id in candidate_ids
+        ]
+        candidate_ranked.sort(key=lambda kv: (-kv[1], kv[0]))
+    candidate_info = _track_info(client, [track_id for track_id, _ in candidate_ranked[:candidate_limit]])
     items: list[dict[str, Any]] = []
     per_artist_count: dict[str, int] = {}
-    for track_id, score in ranked:
+    for track_id, score in candidate_ranked:
         meta = candidate_info.get(track_id)
         if not meta:
             continue
@@ -208,7 +237,10 @@ def recommend(
         if per_artist_count.get(artist_id, 0) >= per_artist:
             continue
         per_artist_count[artist_id] = per_artist_count.get(artist_id, 0) + 1
-        _, source, reason = reasons[track_id]
+        if rerank_model and track_id in model_scores:
+            source, reason = f"{rerank_model}_rerank", f"xếp hạng lại bằng {rerank_model.upper()}"
+        else:
+            _, source, reason = reasons.get(track_id, (0.0, "realtime", "gợi ý realtime"))
         items.append({
             "track_id": track_id, "track": meta.get("track"), "artist": meta.get("artist"),
             "album": meta.get("album") or None, "score": round(score, 4), "source": source, "reason": reason,

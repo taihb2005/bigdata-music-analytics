@@ -21,3 +21,6 @@ filelock>=3.13.0
 deltalake>=0.18.0
 pyarrow>=16.0.0
 
+# Offline implicit-feedback recommendation (CPU ALS/BPR)
+implicit>=0.7.2
+

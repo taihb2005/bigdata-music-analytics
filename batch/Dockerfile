@@ -22,6 +22,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt \
 
 # Copy mã nguồn module batch, danh sách users và tests
 COPY batch /app/batch
+COPY stream /app/stream
 COPY dataset/users /app/dataset/users
 COPY tests /app/tests
 

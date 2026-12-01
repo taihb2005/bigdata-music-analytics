@@ -111,6 +111,15 @@ class RecommendTests(unittest.TestCase):
         self.assertEqual(items[0]["track"], "C")  # điểm mô hình + nghe cùng vượt B
         self.assertEqual(items[0]["source"], "model")
 
+    def test_bpr_reranks_realtime_candidates(self) -> None:
+        from stream.processing.model_scores import model_scores_key
+
+        listen(self.r, "carol", "A", uts=T0 + 90_000)
+        self.r.zadd(model_scores_key("carol", "bpr"), {tid("C"): 10.0, tid("B"): 1.0})
+        items = recommend(self.r, "carol", k=5, rerank_model="bpr", rerank_weight=0.7)["items"]
+        self.assertEqual(items[0]["track"], "C")
+        self.assertEqual(items[0]["source"], "bpr_rerank")
+
 
 class PopularityCacheTests(unittest.TestCase):
     def test_cached_until_expiry_or_new_hour(self) -> None:

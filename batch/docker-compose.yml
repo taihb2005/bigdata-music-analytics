@@ -196,6 +196,14 @@ services:
       MINIO_QUALITY_BUCKET: ${MINIO_QUALITY_BUCKET:-quality}
       MINIO_DEMO_SILVER_BUCKET: ${MINIO_DEMO_SILVER_BUCKET:-silver-demo}
       MINIO_SILVER_PREFIX: ${MINIO_SILVER_PREFIX:-}
+      MINIO_GOLD_BUCKET: ${MINIO_GOLD_BUCKET:-gold}
+      MINIO_GOLD_PREFIX: ${MINIO_GOLD_PREFIX:-recommendation}
+      SPEED_REDIS_URL: redis://redis-speed:6379/0
+      RECOMMENDATION_TOP_N: ${RECOMMENDATION_TOP_N:-50}
+      RECOMMENDATION_FACTORS: ${RECOMMENDATION_FACTORS:-64}
+      RECOMMENDATION_ITERATIONS: ${RECOMMENDATION_ITERATIONS:-20}
+      RECOMMENDATION_THREADS: ${RECOMMENDATION_THREADS:-4}
+      RECOMMENDATION_WEIGHT_MODE: ${RECOMMENDATION_WEIGHT_MODE:-log1p}
       SILVER_PUSH_INCLUDE_QUALITY: ${SILVER_PUSH_INCLUDE_QUALITY:-true}
       SILVER_PUSH_FORCE: ${SILVER_PUSH_FORCE:-false}
       REDIS_PASSWORD: ${REDIS_PASSWORD}
@@ -211,6 +219,7 @@ services:
     networks:
       - bigdata-common-net
       - batch-net
+      - data-net
 
   celery-beat:
     image: bigdata-batch:local
@@ -290,6 +299,9 @@ networks:
     driver: bridge
   batch-net:
     name: batch-net
+  data-net:
+    name: data-net
+    external: true
     driver: bridge
 
 volumes:

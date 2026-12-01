@@ -48,6 +48,17 @@ def _int_param(query: dict[str, list[str]], name: str, default: int, low: int, h
     return value
 
 
+def _float_param(query: dict[str, list[str]], name: str, default: float, low: float, high: float) -> float:
+    raw = query.get(name, [str(default)])[0]
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ApiError(400, f"{name} phải là số") from None
+    if not low <= value <= high:
+        raise ApiError(400, f"{name} phải trong khoảng {low}..{high}")
+    return value
+
+
 class PooledHBaseReader:
     """Đọc HBase từ API qua happybase.ConnectionPool.
 
@@ -93,10 +104,15 @@ class AnalyticsReader:
                     top=_int_param(query, "top", 10, 1, 100), recent=_int_param(query, "recent", 10, 0, 50),
                 )
             elif parts[2] == "recommendations":
+                rerank = query.get("rerank", ["bpr"])[0].strip().lower()
+                if rerank in {"", "none", "off"}:
+                    rerank = None
                 data = recommend(
                     self.redis, username,
                     k=_int_param(query, "k", 10, 1, 50), anchors=_int_param(query, "anchors", 5, 1, 20),
                     per_artist=_int_param(query, "per_artist", 2, 1, 10),
+                    rerank_model=rerank,
+                    rerank_weight=_float_param(query, "rerank_weight", 0.7, 0.0, 1.0),
                 )
             elif parts[2] == "trend":
                 data = read_user_trend(self.redis, username, n=_int_param(query, "n", 20, 1, 50))
