@@ -1,13 +1,19 @@
-"""Read published batch results over HTTP. Start with python -m batch.gold.api."""
+"""Read published batch results and Item-KNN recommendations over HTTP."""
 import argparse
 import json
 import logging
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from common.env import load_env
 
 from .catalog import RUN_ID, Settings
+from .knn_constants import (
+    DEFAULT_RECOMMENDATIONS_PREFIX,
+    ITEM_SIMILAR_TRACKS_TABLE,
+    USER_RECOMMENDATIONS_TABLE,
+)
 from .parquet import GoldStore
 
 
@@ -27,15 +33,71 @@ def integer_param(query, name, default, low, high):
     return value
 
 
+def _derive_recommendation_store(store):
+    if store is None or not hasattr(store, "settings"):
+        return None
+    rec_prefix = os.getenv("MINIO_GOLD_RECOMMENDATIONS_PREFIX", DEFAULT_RECOMMENDATIONS_PREFIX)
+    derived = GoldStore.for_recommendations(store.settings.with_prefix(rec_prefix))
+    derived.client = store.client
+    if "filesystem" in store.__dict__:
+        derived.filesystem = store.filesystem
+    return derived
+
+
 class GoldReader:
-    def __init__(self, store):
+    def __init__(self, store, rec_store=None):
         self.store = store
+        self.rec_store = rec_store if rec_store is not None else _derive_recommendation_store(store)
+
+    def _route_recommendations(self, tail_parts, query):
+        if len(tail_parts) > 1:
+            raise ApiError(404, "Không có đường dẫn này")
+        if self.rec_store is None:
+            raise ApiError(503, "API chưa cấu hình kho Gold")
+        run = query.get("run_id", [None])[0]
+        if run is not None and not RUN_ID.fullmatch(run):
+            raise ApiError(400, "run_id không hợp lệ")
+        limit = integer_param(query, "limit", 100, 1, 1000)
+        offset = integer_param(query, "offset", 0, 0, 2**63 - 1)
+        try:
+            manifest = self.rec_store.manifest(run) if run else self.rec_store.latest()
+            if manifest is None:
+                raise ApiError(
+                    404,
+                    "Không tìm thấy lần xuất gợi ý Gold" if run else "Chưa có lần xuất gợi ý Gold hoàn tất",
+                )
+            if not tail_parts:
+                return manifest
+            table = tail_parts[0]
+            if table not in manifest["tables"]:
+                raise ApiError(404, "Không có bảng này trong lần xuất gợi ý Gold đã chọn")
+            user_id = query.get("user_id", [""])[0].strip()
+            track_id = query.get("track_id", [""])[0].strip()
+            if user_id and table != USER_RECOMMENDATIONS_TABLE:
+                raise ApiError(400, "Bảng này không có bộ lọc user_id")
+            if track_id and table != ITEM_SIMILAR_TRACKS_TABLE:
+                raise ApiError(400, "Bảng này không có bộ lọc track_id")
+            return self.rec_store.page(
+                manifest,
+                table,
+                offset,
+                limit,
+                user_id=user_id or None,
+                track_id=track_id or None,
+            )
+        except ApiError:
+            raise
+        except Exception as exc:
+            logging.error("Gold recommendations storage error: %s", type(exc).__name__)
+            raise ApiError(503, "Chưa đọc được dữ liệu gợi ý Gold từ MinIO") from exc
 
     def route(self, path, query):
-        parts = path.strip("/").split("/")
-        if parts == ["health"]:
+        raw_parts = [p for p in path.strip("/").split("/") if p]
+        if raw_parts == ["health"]:
             return {"status": "ok", "service": "batch-gold"}
-        if parts[:2] != ["batch", "gold"] or len(parts) > 3:
+        if raw_parts[:3] == ["batch", "gold", "recommendations"]:
+            return self._route_recommendations([unquote(p) for p in raw_parts[3:]], query)
+        if raw_parts[:2] != ["batch", "gold"] or len(raw_parts) > 3:
             raise ApiError(404, "Không có đường dẫn này")
         if self.store is None:
             raise ApiError(503, "API chưa cấu hình kho Gold")
@@ -48,9 +110,9 @@ class GoldReader:
             manifest = self.store.manifest(run) if run else self.store.latest()
             if manifest is None:
                 raise ApiError(404, "Không tìm thấy lần xuất Gold" if run else "Chưa có lần xuất Gold hoàn tất")
-            if len(parts) == 2:
+            if len(raw_parts) == 2:
                 return manifest
-            table = unquote(parts[2])
+            table = unquote(raw_parts[2])
             if table not in manifest["tables"]:
                 raise ApiError(404, "Không có bảng này trong lần xuất Gold đã chọn")
             user_id = query.get("user_id", [""])[0].strip()
@@ -98,10 +160,12 @@ def main():
     load_env()
     try:
         store = GoldStore(Settings.from_env())
+        rec_store = GoldStore.for_recommendations(Settings.for_recommendations())
     except ValueError as exc:
         logging.error("Gold configuration error: %s", exc)
         store = None
-    with ThreadingHTTPServer((args.host, args.port), make_handler(GoldReader(store))) as server:
+        rec_store = None
+    with ThreadingHTTPServer((args.host, args.port), make_handler(GoldReader(store, rec_store))) as server:
         server.serve_forever()
 
 

@@ -1,4 +1,4 @@
-"""Read immutable Gold Parquet parts by page, including Spark notebook exports."""
+"""Read immutable Gold Parquet parts by page, including Spark exports and recommendations."""
 from __future__ import annotations
 
 from datetime import date, datetime
@@ -25,8 +25,15 @@ class GoldStore(GoldCatalog):
             if (remote.metadata.num_rows != expected.metadata.num_rows
                     or remote.schema_arrow != expected.schema_arrow):
                 raise IOError(f"Gold Parquet verification failed for {name}")
-            spark_types = {"int32": "integer", "int64": "long", "double": "double", "string": "string",
-                           "date32[day]": "date", "timestamp[us]": "timestamp"}
+            spark_types = {
+                "int32": "integer",
+                "int64": "long",
+                "double": "double",
+                "string": "string",
+                "bool": "boolean",
+                "date32[day]": "date",
+                "timestamp[us]": "timestamp",
+            }
             fields = [{"name": f.name, "type": spark_types[str(f.type)], "nullable": f.nullable,
                        "metadata": {}} for f in remote.schema_arrow]
             return {"path": f"s3a://{self.bucket}/{self.key(run, name)}", "rows": remote.metadata.num_rows,
@@ -65,18 +72,8 @@ class GoldStore(GoldCatalog):
     def _daily_table(self, run, table):
         return self._dataset(run, table).to_table()
 
-    def _user_page(self, run, table, user_id, peer, offset, limit):
-        import pyarrow.dataset as ds
-
-        if table == "genre_similarity":
-            if peer:
-                first, second = sorted((user_id, peer))
-                predicate = (ds.field("u1") == first) & (ds.field("u2") == second)
-            else:
-                predicate = (ds.field("u1") == user_id) | (ds.field("u2") == user_id)
-        else:
-            predicate = ds.field("user_id") == user_id
-        dataset = self._dataset(run, table)
+    @staticmethod
+    def _slice_filtered_dataset(dataset, predicate, offset, limit):
         total = dataset.count_rows(filter=predicate)
         rows = []
         if offset < total:
@@ -90,13 +87,40 @@ class GoldStore(GoldCatalog):
                     break
         return total, rows
 
-    def page(self, manifest, table, offset, limit, *, user_id=None, peer=None):
+    def _user_page(self, run, table, user_id, peer, offset, limit):
+        import pyarrow.dataset as ds
+
+        dataset = self._dataset(run, table)
+        if table == "genre_similarity":
+            if peer:
+                first, second = sorted((user_id, peer))
+                predicate = (ds.field("u1") == first) & (ds.field("u2") == second)
+            else:
+                predicate = (ds.field("u1") == user_id) | (ds.field("u2") == user_id)
+            return self._slice_filtered_dataset(dataset, predicate, offset, limit)
+
+        predicate = ds.field("user_id") == user_id
+        total, rows = self._slice_filtered_dataset(dataset, predicate, offset, limit)
+        if total == 0 and user_id != user_id.lower():
+            return self._slice_filtered_dataset(dataset, ds.field("user_id") == user_id.lower(), offset, limit)
+        return total, rows
+
+    def _track_page(self, run, table, track_id, offset, limit):
+        import pyarrow.dataset as ds
+
+        dataset = self._dataset(run, table)
+        predicate = ds.field("track_id") == track_id
+        return self._slice_filtered_dataset(dataset, predicate, offset, limit)
+
+    def page(self, manifest, table, offset, limit, *, user_id=None, peer=None, track_id=None):
         run = manifest["run_id"]
         total = manifest["tables"][table]["rows"]
         rows = []
         small_tables = (*DAILY_TABLES, "genre_by_hour", "genre_by_weekday")
         if user_id:
             total, rows = self._user_page(run, table, user_id, peer, offset, limit)
+        elif track_id:
+            total, rows = self._track_page(run, table, track_id, offset, limit)
         elif offset < total and manifest.get("pipeline_version") in (2, 3, 4) and table in small_tables:
             data = self._daily_table(run, table)
             if data.num_rows != total:
@@ -105,9 +129,12 @@ class GoldStore(GoldCatalog):
         elif offset < total:
             skip = offset
             prefix = self.key(run, table + "/")
-            for item in self.client.list_objects(self.bucket, prefix=prefix, recursive=True):
-                if not item.object_name.endswith(".parquet"):
-                    continue
+            objects = sorted(
+                (item for item in self.client.list_objects(self.bucket, prefix=prefix, recursive=True)
+                 if item.object_name.endswith(".parquet")),
+                key=lambda item: item.object_name,
+            )
+            for item in objects:
                 with self.filesystem.open_input_file(f"{self.bucket}/{item.object_name}") as obj:
                     part = pq.ParquetFile(obj, coerce_int96_timestamp_unit="us")
                     if skip >= part.metadata.num_rows:

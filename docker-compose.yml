@@ -35,3 +35,4 @@ volumes:
   redis_data:
   hbase_data_v2:
   hbase_zk:
+  spark_notebook:

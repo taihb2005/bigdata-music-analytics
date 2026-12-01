@@ -182,6 +182,8 @@ services:
       context: .
       dockerfile: docker/gold.Dockerfile
     container_name: batch_gold_worker
+    mem_limit: ${GOLD_MEM_LIMIT:-4g}
+    memswap_limit: ${GOLD_MEM_LIMIT:-4g}
     env_file:
       - .env
     environment:
