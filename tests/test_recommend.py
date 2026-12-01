@@ -120,6 +120,126 @@ class RecommendTests(unittest.TestCase):
         self.assertEqual(items[0]["track"], "C")
         self.assertEqual(items[0]["source"], "bpr_rerank")
 
+    def test_rerank_keeps_realtime_label_when_realtime_dominates(self) -> None:
+        from stream.processing.model_scores import model_scores_key
+
+        listen(self.r, "carol", "A", uts=T0 + 90_000)
+        # B mạnh nhất ở đồ thị nghe cùng, model chỉ đẩy nhẹ; C là gợi ý chính của model.
+        self.r.zadd(model_scores_key("carol", "bpr"), {tid("C"): 10.0, tid("B"): 1.0})
+        items = {item["track"]: item for item in
+                 recommend(self.r, "carol", k=5, rerank_model="bpr", rerank_weight=0.3)["items"]}
+        self.assertEqual(items["B"]["source"], "co_listen")
+
+    def test_rerank_skips_tracks_just_heard(self) -> None:
+        from stream.processing.model_scores import model_scores_key
+
+        listen(self.r, "carol", "A", uts=T0 + 90_000)
+        self.r.zadd(model_scores_key("carol", "bpr"), {tid("A"): 99.0, tid("C"): 1.0})
+        items = recommend(self.r, "carol", k=5, rerank_model="bpr")["items"]
+        self.assertNotIn(tid("A"), [item["track_id"] for item in items])
+
+    def test_rerank_does_not_also_blend_model_into_realtime(self) -> None:
+        from stream.processing.model_scores import model_scores_key
+
+        listen(self.r, "carol", "A", uts=T0 + 90_000)
+        self.r.zadd(model_scores_key("carol", "als"), {tid("C"): 10.0})
+        self.r.zadd(model_scores_key("carol", "bpr"), {tid("C"): 10.0})
+        # weight 0: chỉ còn realtime, B (nghe cùng A nhiều hơn) phải đứng trên C; nếu model bị cộng lén
+        # vào điểm realtime thì C sẽ vượt lên.
+        with_rerank = recommend(self.r, "carol", k=5, rerank_model="bpr", rerank_weight=0.0)["items"]
+        self.assertEqual([item["track"] for item in with_rerank][:2], ["B", "C"])
+        without = recommend(self.r, "carol", k=5, rerank_model=None)["items"]
+        self.assertEqual(without[0]["track"], "C")  # tắt rerank: model vào qua factor như cũ
+
+
+    def test_falls_back_to_other_model_when_requested_one_is_missing(self) -> None:
+        from stream.processing.model_scores import model_scores_key
+
+        listen(self.r, "carol", "A", uts=T0 + 90_000)
+        self.r.zadd(model_scores_key("carol", "als"), {tid("C"): 10.0})   # chỉ có ALS, không có BPR
+        result = recommend(self.r, "carol", k=5, rerank_model="bpr", rerank_weight=0.7)
+        self.assertEqual(result["rerank_model"], "als")
+        self.assertEqual(result["items"][0]["source"], "als_rerank")
+
+
+class PenaltyTests(unittest.TestCase):
+    """Bài gợi ý user đã bấm nghe bị giảm điểm (giảm dần theo thời gian) để nhường chỗ cho bài khác."""
+
+    def setUp(self) -> None:
+        self.r = FakeRedis()
+        for index, user in enumerate(["u1", "u2", "u3"]):
+            listen(self.r, user, "A", uts=T0 + index * 10_000)
+            listen(self.r, user, "B", uts=T0 + index * 10_000 + 200)
+        listen(self.r, "u4", "A", uts=T0 + 50_000)
+        listen(self.r, "u4", "C", uts=T0 + 50_200)
+        listen(self.r, "carol", "A", uts=T0 + 90_000)
+        self.now = T0 + 90_100
+
+    def tracks(self, **kwargs):
+        return [item["track"] for item in recommend(self.r, "carol", k=5, now=self.now, **kwargs)["items"]]
+
+    def test_clicked_recommendation_drops_and_others_move_up(self) -> None:
+        from stream.processing.recommend_store import record_penalty
+
+        self.assertEqual(self.tracks()[0], "B")
+        record_penalty(self.r, "carol", tid("B"), at=self.now)
+        items = recommend(self.r, "carol", k=5, now=self.now)["items"]
+        self.assertEqual(items[0]["track"], "C")
+        penalized = next(item for item in items if item["track"] == "B")
+        self.assertAlmostEqual(penalized["penalty"], 0.8)
+
+    def test_penalty_fades_over_time(self) -> None:
+        from stream.processing.recommend_store import PENALTY_HALF_LIFE, PENALTY_MAX_AGE, record_penalty
+
+        record_penalty(self.r, "carol", tid("B"), at=self.now)
+        self.now += 3 * PENALTY_HALF_LIFE          # còn phạt 0.8 / 8 = 0.1: B mạnh hơn C nên trở lại đầu
+        self.assertEqual(self.tracks()[0], "B")
+        self.now += PENALTY_MAX_AGE                # hết hạn: không còn phạt
+        self.assertNotIn("penalty", recommend(self.r, "carol", k=5, now=self.now)["items"][0])
+
+    def test_penalties_can_be_turned_off(self) -> None:
+        from stream.processing.recommend_store import record_penalty
+
+        record_penalty(self.r, "carol", tid("B"), at=self.now)
+        self.assertEqual(self.tracks(apply_penalties=False)[0], "B")
+
+    def test_listening_to_a_served_track_counts_as_click(self) -> None:
+        from stream.api.server import AnalyticsReader
+        from stream.processing.recommend_store import penalty_key
+
+        reader = AnalyticsReader(self.r, clock=lambda: self.now)
+        served = [item["track"] for item in reader.route("/users/carol/recommendations", {"k": ["3"]})["items"]]
+        self.assertIn("B", served)
+        listen(self.r, "carol", "B", uts=self.now + 120)       # nghe bài vừa được gợi ý
+        listen(self.r, "carol", "Z", uts=self.now + 180)       # bài không được gợi ý: không phạt
+        self.assertEqual(set(self.r.zsets.get(penalty_key("carol"), {})), {tid("B")})
+
+    def test_old_listens_replayed_later_are_not_clicks(self) -> None:
+        from stream.api.server import AnalyticsReader
+        from stream.processing.recommend_store import penalty_key
+
+        AnalyticsReader(self.r, clock=lambda: self.now).route("/users/carol/recommendations", {"k": ["3"]})
+        listen(self.r, "carol", "B", uts=self.now - 3600)      # nghe TRƯỚC lúc gợi ý (dữ liệu cũ nạp lại)
+        self.assertEqual(self.r.zsets.get(penalty_key("carol"), {}), {})
+
+    def test_record_flag_skips_served_log(self) -> None:
+        from stream.api.server import AnalyticsReader
+        from stream.processing.recommend_store import served_key
+
+        AnalyticsReader(self.r, clock=lambda: self.now).route("/users/carol/recommendations", {"record": ["0"]})
+        self.assertEqual(self.r.zsets.get(served_key("carol"), {}), {})
+
+    def test_click_endpoint(self) -> None:
+        from stream.api.server import AnalyticsReader, ApiError
+
+        reader = AnalyticsReader(self.r, clock=lambda: self.now)
+        result = reader.post("/users/Carol/recommendations/click", {"track_id": tid("B")})
+        self.assertEqual((result["username"], result["track_id"]), ("carol", tid("B")))
+        self.assertEqual(self.tracks()[0], "C")
+        with self.assertRaises(ApiError) as ctx:
+            reader.post("/users/carol/recommendations/click", {"track_id": "B"})
+        self.assertEqual(ctx.exception.status, 400)
+
 
 class PopularityCacheTests(unittest.TestCase):
     def test_cached_until_expiry_or_new_hour(self) -> None:
@@ -178,6 +298,23 @@ class EvaluateTests(unittest.TestCase):
         results = report["results"]
         self.assertGreater(results["co_listen"]["hit@10"], results["popularity"]["hit@10"])
         self.assertGreaterEqual(results["blend"]["hit@10"], results["popularity"]["hit@10"])
+
+    def test_eval_with_models_trains_only_on_the_past(self) -> None:
+        from stream.processing.model_scores import model_scores_key
+        from stream.tools.evaluate_recs import evaluate, model_methods
+
+        rows = []
+        for user in range(40):
+            base = T0 + user * 4000
+            for offset, track in ((0, f"X{user % 4}"), (100, "Hit"), (200, f"Y{user % 4}")):
+                rows.append(analytics_values(adapt_event(bronze_event(
+                    user=f"u{user}", track=track, artist=f"Ar{track}", uts=base + offset))))
+        r = FakeRedis()
+        report = evaluate(r, rows, train_ratio=0.5, k=3, max_evals=50, progress_every=0,
+                          methods=model_methods(), with_models=True)
+        self.assertEqual(report["models"]["users"], 20)                   # chỉ user ở nửa đầu
+        self.assertFalse(r.zsets.get(model_scores_key("u39", "bpr")))     # user tương lai không có điểm model
+        self.assertIn("bpr_w0.5", report["results"])
 
 
 if __name__ == "__main__":

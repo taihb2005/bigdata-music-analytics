@@ -1,10 +1,13 @@
-"""API HTTP chỉ đọc cho kết quả của speed layer (chỉ dùng thư viện chuẩn).
+"""API HTTP cho kết quả của speed layer (chỉ dùng thư viện chuẩn).
 
   GET /health
   GET /users/<username>/analytics?top=10&recent=10   thống kê của user (Redis)
   GET /users/<username>/trend?n=20                   xu hướng N lượt nghe gần nhất (Redis)
   GET /users/<username>/events?limit=20              scrobble mới nhất (HBase)
   GET /users/<username>/recommendations?k=10         gợi ý bài nghe tiếp, dựa vào bài vừa nghe (Redis)
+      &rerank=bpr|als|none&rerank_weight=0.3           trộn với model của batch (mặc định BPR, 0.3)
+      &record=0                                         không ghi lại danh sách đã gợi ý (mặc định có ghi)
+  POST /users/<username>/recommendations/click       {"track_id": "t:..."}: user bấm nghe bài gợi ý -> phạt bài đó
   GET /global/top?kind=tracks|artists|albums&window=5m|15m|1h|6h|24h&k=10[&end=<epoch>]
 
 Không có `end` thì "bây giờ" là bucket mới nhất có dữ liệu (đúng khi replay dữ liệu cũ).
@@ -26,7 +29,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from stream.common.ids import user_key
 from stream.processing.realtime_store import WINDOWS
-from stream.processing.recommend_store import recommend
+from stream.processing.recommend_store import DEFAULT_RERANK_WEIGHT, record_penalty, record_served, recommend
 from stream.storage.redis_reader import read_global, read_user_analytics, read_user_trend
 
 
@@ -112,8 +115,13 @@ class AnalyticsReader:
                     k=_int_param(query, "k", 10, 1, 50), anchors=_int_param(query, "anchors", 5, 1, 20),
                     per_artist=_int_param(query, "per_artist", 2, 1, 10),
                     rerank_model=rerank,
-                    rerank_weight=_float_param(query, "rerank_weight", 0.7, 0.0, 1.0),
+                    rerank_weight=_float_param(query, "rerank_weight", DEFAULT_RERANK_WEIGHT, 0.0, 1.0),
+                    now=self.clock(),
                 )
+                # Ghi lại bài đã gợi ý: nếu sau đó user nghe đúng bài này (scrobble về qua Kafka), speed
+                # coi là bấm nghe gợi ý và phạt bài đó (recommend_store.update_recommendation_state).
+                if query.get("record", ["1"])[0] not in {"0", "false", "no"}:
+                    record_served(self.redis, username, [item["track_id"] for item in data["items"]], now=self.clock())
             elif parts[2] == "trend":
                 data = read_user_trend(self.redis, username, n=_int_param(query, "n", 20, 1, 50))
             elif parts[2] == "events":
@@ -142,13 +150,41 @@ class AnalyticsReader:
                                now=self.clock())
         raise ApiError(404, "Không có đường dẫn này")
 
+    def post(self, path: str, body: dict) -> dict:
+        parts = [unquote(part) for part in path.strip("/").split("/") if part]
+        if len(parts) == 4 and parts[0] == "users" and parts[2:] == ["recommendations", "click"]:
+            track_id = str(body.get("track_id", "")).strip()
+            if not track_id.startswith("t:"):
+                raise ApiError(400, "Cần track_id dạng t:<hash> (lấy từ danh sách gợi ý)")
+            now = self.clock()
+            record_penalty(self.redis, parts[1], track_id, at=now)
+            return {"username": user_key(parts[1]), "track_id": track_id, "penalized_at": int(now)}
+        raise ApiError(404, "Không có đường dẫn này")
+
 
 def make_handler(reader: AnalyticsReader):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 (tên do http.server quy định)
             parsed = urlparse(self.path)
+            self._respond(lambda: reader.route(parsed.path, parse_qs(parsed.query)))
+
+        def do_POST(self) -> None:  # noqa: N802
+            def handle():
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 64 * 1024:
+                    raise ApiError(413, "Body quá lớn")
+                try:
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                except ValueError:
+                    raise ApiError(400, "Body phải là JSON") from None
+                if not isinstance(body, dict):
+                    raise ApiError(400, "Body phải là JSON object")
+                return reader.post(urlparse(self.path).path, body)
+            self._respond(handle)
+
+        def _respond(self, handle) -> None:
             try:
-                payload, status = reader.route(parsed.path, parse_qs(parsed.query)), 200
+                payload, status = handle(), 200
             except ApiError as exc:
                 payload, status = {"error": exc.message}, exc.status
             except Exception as exc:  # noqa: BLE001 (lỗi hạ tầng: trả 500 thay vì làm chết server)

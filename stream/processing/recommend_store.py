@@ -12,6 +12,9 @@ Trạng thái trên Redis (mọi khóa có TTL, vì Redis chạy noeviction):
   rec:pop:<giờ>          ZSET track_id -> lượt nghe             độ phổ biến theo giờ (theo lúc nghe)
   rec:track:<track_id>   HASH track, artist, album, artist_id   để hiển thị
   rec:seen:<event_id>    khóa khử trùng riêng, để nạp bù/chạy lại không đếm dôi
+  rec:user:<u>:served    ZSET track_id -> lúc API trả gợi ý     để nhận ra user nghe đúng bài được gợi ý
+  rec:user:<u>:penalty   ZSET track_id -> lúc bị phạt            bài gợi ý user đã bấm nghe (điểm bị giảm)
+  rec:model:<m>:user:<u> ZSET track_id -> điểm ALS/BPR           do batch nạp (model_scores.py)
 
 Hai bài "nghe cùng nhau" khi cùng một user nghe cách nhau không quá CO_WINDOW_SECONDS (theo lúc nghe,
 không theo thứ tự message đến), nên event đến muộn hay lệch thứ tự vẫn ghép đúng.
@@ -43,10 +46,68 @@ W_POP = 0.1
 W_FACTOR = 1.0
 DEFAULT_WEIGHTS = {"co": W_CO, "artist": W_ARTIST, "pop": W_POP, "factor": W_FACTOR}
 ANCHOR_DECAY = 0.5       # bài nghe gần nhất trọng số 1, bài trước 0.5, trước nữa 0.25...
+# Trọng số model khi rerank. Đánh giá prequential (evaluate_recs --models, 260k lượt nghe): realtime thuần
+# Hit@10 9.3%; w=0.3 8.9% (trong sai số); w=0.5 6.2%; w=0.7 0.6%. Model lớn hơn làm hỏng gợi ý "bài tiếp theo".
+DEFAULT_RERANK_WEIGHT = 0.3
+
+# Phạt bài gợi ý đã được user bấm nghe, để lần sau nhường chỗ cho bài khác. Điểm bị nhân với
+# (1 - PENALTY_STRENGTH · 0.5^(tuổi / PENALTY_HALF_LIFE)): vừa nghe thì còn 20%, sau 1 ngày còn 60%,
+# sau vài ngày gần như hết phạt. Bài trong 50 bài vừa nghe vẫn bị loại hẳn như trước.
+PENALTY_STRENGTH = 0.8
+PENALTY_HALF_LIFE = 24 * 3600
+PENALTY_MAX_AGE = 7 * 86400      # quá hạn này thì coi như hết phạt, xóa khỏi Redis
+SERVED_WINDOW = 6 * 3600         # nghe trong 6 giờ sau khi được gợi ý thì tính là "bấm nghe gợi ý"
+SERVED_MAX = 200                 # số bài đã gợi ý gần nhất giữ lại cho mỗi user
+CLOCK_SKEW = 300                 # chênh giờ cho phép giữa lúc gợi ý (API) và lúc nghe (Last.fm)
 
 
 def session_key(username: str) -> str:
     return f"{REC}:user:{user_key(username)}:session"
+
+
+def served_key(username: str) -> str:
+    return f"{REC}:user:{user_key(username)}:served"
+
+
+def penalty_key(username: str) -> str:
+    return f"{REC}:user:{user_key(username)}:penalty"
+
+
+def record_served(client, username: str, track_ids: list[str], now: float | None = None) -> None:
+    """Ghi lại các bài vừa trả về cho user, để nhận ra khi user nghe đúng bài được gợi ý."""
+    if not track_ids:
+        return
+    served_at = int(now if now is not None else time.time())
+    key = served_key(username)
+    pipe = client.pipeline(transaction=False)
+    pipe.zadd(key, {track_id: served_at for track_id in track_ids})
+    pipe.zremrangebyscore(key, "-inf", served_at - SERVED_WINDOW)
+    pipe.zremrangebyrank(key, 0, -(SERVED_MAX + 1))
+    pipe.expire(key, SERVED_WINDOW)
+    pipe.execute()
+
+
+def record_penalty(client, username: str, track_id: str, at: float | None = None) -> None:
+    """Phạt `track_id` cho user (gọi khi user bấm nghe bài gợi ý). Bấm lại thì tính lại từ đầu."""
+    penalized_at = int(at if at is not None else time.time())
+    key = penalty_key(username)
+    pipe = client.pipeline(transaction=False)
+    pipe.zadd(key, {track_id: penalized_at}, gt=True)
+    pipe.zremrangebyscore(key, "-inf", penalized_at - PENALTY_MAX_AGE)
+    pipe.zrem(served_key(username), track_id)
+    pipe.expire(key, PENALTY_MAX_AGE)
+    pipe.execute()
+
+
+def penalty_factors(client, username: str, now: float | None = None) -> dict[str, float]:
+    """track_id -> hệ số nhân điểm (< 1) của các bài đang bị phạt."""
+    now = now if now is not None else time.time()
+    factors: dict[str, float] = {}
+    for track_id, penalized_at in client.zrangebyscore(penalty_key(username), now - PENALTY_MAX_AGE, "+inf",
+                                                       withscores=True):
+        age = max(0.0, now - float(penalized_at))
+        factors[track_id] = 1.0 - PENALTY_STRENGTH * 0.5 ** (age / PENALTY_HALF_LIFE)
+    return factors
 
 
 def co_key(track_id: str) -> str:
@@ -91,6 +152,12 @@ def update_recommendation_state(client, values: dict[str, str]) -> bool:
     track_id, artist_id = ids
     played = int(values["played_epoch"])
     session = session_key(values["username"])
+
+    # Nghe đúng bài vừa được gợi ý (sau lúc gợi ý, trong SERVED_WINDOW) = bấm nghe gợi ý -> phạt bài đó.
+    # So theo lúc nghe nên dữ liệu cũ nạp lại/replay không bị tính nhầm.
+    served_at = client.zscore(served_key(values["username"]), track_id)
+    if served_at is not None and served_at - CLOCK_SKEW <= played <= served_at + SERVED_WINDOW:
+        record_penalty(client, values["username"], track_id, at=played)
 
     neighbors = [
         member for member in client.zrangebyscore(session, played - CO_WINDOW_SECONDS, played + CO_WINDOW_SECONDS)
@@ -158,7 +225,9 @@ def recommend(
     factor_scores: dict[str, float] | None = None,
     weights: dict[str, float] | None = None,
     rerank_model: str | None = "bpr",
-    rerank_weight: float = 0.7,
+    rerank_weight: float = DEFAULT_RERANK_WEIGHT,
+    apply_penalties: bool = True,
+    now: float | None = None,
 ) -> dict[str, Any]:
     """Top-k bài gợi ý cho user, kèm lý do. Không có lịch sử thì trả bài đang thịnh hành.
 
@@ -166,9 +235,14 @@ def recommend(
     mỗi nguồn chuẩn hóa về [0, 1], bài nghe càng gần đây càng nặng ký (ANCHOR_DECAY). Bỏ bài user vừa
     nghe và giữ tối đa `per_artist` bài mỗi nghệ sĩ cho đa dạng. `weights` ghi đè trọng số
     (khóa co, artist, pop, factor), dùng khi đánh giá từng nguồn riêng (stream/tools/evaluate_recs.py).
+
+    `rerank_model` (mặc định BPR): trộn điểm realtime với điểm model theo `rerank_weight`; model chưa có điểm
+    cho user thì dùng model còn lại, không có cả hai thì chỉ còn realtime. Cuối cùng nhân điểm bài user
+    vừa bấm nghe từ gợi ý với hệ số phạt (`penalty_factors`), để nhường chỗ cho bài khác.
     """
     w = {**DEFAULT_WEIGHTS, **(weights or {})}
-    if factor_scores is None:
+    if factor_scores is None and not rerank_model:
+        # Có rerank thì model đã vào ở bước xếp hạng lại; nạp thêm ở đây sẽ tính model hai lần.
         factor_scores = load_blended_model_scores(client, username)
     session = client.zrevrange(session_key(username), 0, SESSION_MAX - 1, withscores=True)
     heard = {member for member, _ in session}
@@ -204,27 +278,39 @@ def recommend(
     ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
     candidate_limit = max(k * 5, 50)
     candidate_ranked = ranked[:candidate_limit]
+    model_part: dict[str, float] = {}     # phần điểm do model rerank đóng góp, để gắn nhãn nguồn
+    realtime_part: dict[str, float] = {}
+    used_model = None
     model_scores: dict[str, float] = {}
     if rerank_model:
         rerank_model = rerank_model.lower()
         if rerank_model not in {"als", "bpr"}:
             raise ValueError("rerank_model phải là 'als', 'bpr' hoặc None")
-        model_scores = load_model_scores(client, username, model=rerank_model, limit=candidate_limit)
+        # Model được chọn chưa có điểm cho user (chưa train/hết hạn) thì dùng model còn lại.
+        for name in (rerank_model, "als" if rerank_model == "bpr" else "bpr"):
+            model_scores = {
+                track_id: score
+                for track_id, score in load_model_scores(client, username, model=name, limit=candidate_limit).items()
+                if track_id not in heard
+            }
+            if model_scores:
+                used_model = name
+                break
+    if used_model:
         realtime_scores = dict(candidate_ranked)
-        # Include model-only candidates so a strong offline recommendation is not lost
-        # merely because it was not present in the realtime graph.
+        # Gộp cả bài chỉ có ở model để gợi ý offline mạnh không bị mất chỉ vì chưa có trong đồ thị realtime.
         candidate_ids = set(realtime_scores) | set(model_scores)
         realtime_norm = dict(_normalized(list(realtime_scores.items())))
         model_norm = dict(_normalized(list(model_scores.items())))
         weight = min(1.0, max(0.0, float(rerank_weight)))
-        candidate_ranked = [
-            (
-                track_id,
-                (1.0 - weight) * realtime_norm.get(track_id, 0.0)
-                + weight * model_norm.get(track_id, 0.0),
-            )
-            for track_id in candidate_ids
-        ]
+        for track_id in candidate_ids:
+            realtime_part[track_id] = (1.0 - weight) * realtime_norm.get(track_id, 0.0)
+            model_part[track_id] = weight * model_norm.get(track_id, 0.0)
+        candidate_ranked = [(track_id, realtime_part[track_id] + model_part[track_id]) for track_id in candidate_ids]
+        candidate_ranked.sort(key=lambda kv: (-kv[1], kv[0]))
+    penalties = penalty_factors(client, username, now=now) if apply_penalties else {}
+    if penalties:
+        candidate_ranked = [(track_id, score * penalties.get(track_id, 1.0)) for track_id, score in candidate_ranked]
         candidate_ranked.sort(key=lambda kv: (-kv[1], kv[0]))
     candidate_info = _track_info(client, [track_id for track_id, _ in candidate_ranked[:candidate_limit]])
     items: list[dict[str, Any]] = []
@@ -237,14 +323,18 @@ def recommend(
         if per_artist_count.get(artist_id, 0) >= per_artist:
             continue
         per_artist_count[artist_id] = per_artist_count.get(artist_id, 0) + 1
-        if rerank_model and track_id in model_scores:
-            source, reason = f"{rerank_model}_rerank", f"xếp hạng lại bằng {rerank_model.upper()}"
+        # Nhãn theo nguồn đóng góp nhiều hơn: bài co_listen được model đẩy nhẹ vẫn giữ lý do realtime.
+        if used_model and (track_id not in reasons or model_part.get(track_id, 0.0) > realtime_part.get(track_id, 0.0)):
+            source, reason = f"{used_model}_rerank", f"xếp hạng lại bằng {used_model.upper()}"
         else:
             _, source, reason = reasons.get(track_id, (0.0, "realtime", "gợi ý realtime"))
-        items.append({
+        item = {
             "track_id": track_id, "track": meta.get("track"), "artist": meta.get("artist"),
             "album": meta.get("album") or None, "score": round(score, 4), "source": source, "reason": reason,
-        })
+        }
+        if track_id in penalties:
+            item["penalty"] = round(1.0 - penalties[track_id], 4)   # phần điểm bị trừ vì vừa bấm nghe
+        items.append(item)
         if len(items) >= k:
             break
     return {
@@ -255,6 +345,7 @@ def recommend(
             for member, played in session[:anchors]
         ],
         "items": items,
+        "rerank_model": used_model,
         "generated_at": int(time.time()),
     }
 

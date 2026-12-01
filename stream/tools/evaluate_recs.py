@@ -13,10 +13,15 @@ So sánh các cách tính điểm (cùng một trạng thái):
   co_listen    chỉ đồ thị "nghe cùng nhau"
   blend        công thức đang dùng ở API
 
+Với --models: train ALS/BPR (batch/gold/recommendation) CHỈ trên phần nạp trước, nạp điểm vào db đánh giá
+như batch làm hằng ngày, rồi so thêm: realtime+model (rerank=none), model thuần, và rerank BPR/ALS với
+nhiều rerank_weight. Dùng để chọn rerank_weight mặc định của API.
+
 Chạy trên một database Redis RIÊNG (mặc định db 14 của redis-speed), xóa sạch db đó trước khi chạy,
 không đụng dữ liệu API đang phục vụ (db 0).
 
   python -m stream.tools.evaluate_recs --file data/replay/bronze_team.jsonl --max-evals 4000
+  python -m stream.tools.evaluate_recs --file data/replay/bronze_team.jsonl --models --max-evals 2000
 """
 from __future__ import annotations
 
@@ -51,6 +56,42 @@ METHODS = {
 }
 
 
+def model_methods(weights=(0.3, 0.5, 0.7)) -> dict[str, dict]:
+    """Các cách dùng model của batch để so với realtime thuần (cần --models để có điểm model)."""
+    methods: dict[str, dict] = {
+        "realtime": {"rerank": None, "factor_scores": {}},
+        "realtime+model (rerank=none)": {"rerank": None},
+        "bpr_only": {"rerank": "bpr", "rerank_weight": 1.0},
+        "als_only": {"rerank": "als", "rerank_weight": 1.0},
+    }
+    for model in ("bpr", "als"):
+        for weight in weights:
+            methods[f"{model}_w{weight:g}"] = {"rerank": model, "rerank_weight": weight}
+    return methods
+
+
+def _spec(method: dict) -> dict:
+    """Chuẩn hóa một cách tính: dict trọng số cũ (co/artist/pop) -> realtime thuần, không model."""
+    if "rerank" in method or "weights" in method:
+        return method
+    return {"weights": method, "rerank": None, "factor_scores": {}}
+
+
+def train_model_scores(client, rows: list[dict[str, str]], models=("als", "bpr"), top_n: int = 50) -> dict:
+    """Train ALS/BPR trên `rows` (phần quá khứ) và nạp Top-N vào Redis như task batch hằng ngày."""
+    from batch.gold.recommendation.interactions import build_interaction_matrix
+    from batch.gold.recommendation.trainer import train_model
+    from stream.processing.model_scores import store_model_scores
+
+    matrix = build_interaction_matrix(
+        {"user_id": values["username"], "track_id": item_ids(values)[0]} for values in rows)
+    summary = {"users": matrix.num_users, "items": matrix.num_items}
+    for model in models:
+        _, output = train_model(matrix, model_name=model, iterations=20 if model == "als" else 100, top_n=top_n)
+        summary[model] = store_model_scores(client, output, model=model)
+    return summary
+
+
 def grid_methods(artists=(0.0, 0.1, 0.3, 0.6), pops=(0.0, 0.05, 0.1, 0.3)) -> dict[str, dict[str, float]]:
     """Các baseline cộng mọi bộ trọng số kết hợp (co = 1) để dò trọng số tốt nhất."""
     methods = {name: weights for name, weights in METHODS.items() if name != "blend"}
@@ -76,11 +117,12 @@ def load_sorted(paths: list[Path]) -> list[dict[str, str]]:
 
 def evaluate(client, rows: list[dict[str, str]], train_ratio: float = 0.8, k: int = 10,
              max_evals: int = 4000, progress_every: int = 500,
-             methods: dict[str, dict[str, float]] | None = None) -> dict:
-    methods = methods or METHODS
+             methods: dict[str, dict] | None = None, with_models: bool = False) -> dict:
+    methods = {name: _spec(method) for name, method in (methods or METHODS).items()}
     split = int(len(rows) * train_ratio)
     for values in rows[:split]:
         update_recommendation_state(client, values)
+    models = train_model_scores(client, rows[:split]) if with_models else None
     test = rows[split:]
     # Lấy mẫu đều trong phần test để giới hạn số lần chấm, nhưng VẪN nạp mọi lượt nghe.
     step = max(1, len(test) // max(1, max_evals * 3))
@@ -98,8 +140,10 @@ def evaluate(client, rows: list[dict[str, str]], train_ratio: float = 0.8, k: in
                 evaluated += 1
                 for name, weights in methods.items():
                     started = time.perf_counter()
-                    ranked = [item["track_id"] for item in
-                              recommend(client, values["username"], k=k, weights=weights)["items"]]
+                    ranked = [item["track_id"] for item in recommend(
+                        client, values["username"], k=k, weights=weights.get("weights"),
+                        rerank_model=weights.get("rerank"), rerank_weight=weights.get("rerank_weight", 0.7),
+                        factor_scores=weights.get("factor_scores"), apply_penalties=False)["items"]]
                     totals[name]["ms"] += (time.perf_counter() - started) * 1000
                     if target in ranked:
                         rank = ranked.index(target) + 1
@@ -121,6 +165,7 @@ def evaluate(client, rows: list[dict[str, str]], train_ratio: float = 0.8, k: in
     return {
         "listens": len(rows), "train": split, "test": len(test), "evaluated": evaluated,
         "skipped_cold_start": skipped_cold, "skipped_repeat": skipped_repeat, "k": k,
+        "models": models,
         "test_from": datetime.fromtimestamp(int(test[0]["played_epoch"]), timezone.utc).isoformat() if test else None,
         "results": results,
     }
@@ -137,6 +182,8 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=PROJECT_ROOT / "data" / "eval" / "recs.json")
     parser.add_argument("--keep", action="store_true", help="giữ lại dữ liệu trong db đánh giá")
     parser.add_argument("--grid", action="store_true", help="dò trọng số: chấm thêm nhiều bộ trọng số kết hợp")
+    parser.add_argument("--models", action="store_true",
+                        help="train ALS/BPR trên phần quá khứ rồi so các cách dùng model (chọn rerank_weight)")
     args = parser.parse_args()
     if args.redis_url.rstrip("/").endswith("/0") or args.redis_url.rstrip("/").count("/") < 3:
         raise SystemExit("Hãy chỉ định một database riêng, ví dụ redis://localhost:6380/14 (không dùng db 0)")
@@ -147,8 +194,11 @@ def main() -> None:
     rows = load_sorted(args.file)
     print(f"{len(rows)} lượt nghe, nạp {int(len(rows) * args.train_ratio)} lượt đầu rồi chấm phần còn lại", flush=True)
     try:
+        methods = grid_methods() if args.grid else dict(METHODS)
+        if args.models:
+            methods.update(model_methods())
         report = evaluate(client, rows, train_ratio=args.train_ratio, k=args.k, max_evals=args.max_evals,
-                          methods=grid_methods() if args.grid else None)
+                          methods=methods, with_models=args.models)
     finally:
         if not args.keep:
             client.flushdb()

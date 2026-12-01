@@ -31,6 +31,32 @@ def store_model_scores(client, rows: Iterable[Mapping[str, object]], *, model: s
     return sum(len(scores) for scores in grouped.values())
 
 
+def store_track_metadata(client, metadata: Mapping[str, Mapping[str, str]], *, ttl_seconds: int | None = None) -> int:
+    """Ghi rec:track:<id> cho các bài model gợi ý mà speed chưa có metadata (API bỏ bài thiếu metadata).
+
+    Không ghi đè bài đã có: metadata realtime mới hơn và đang được speed tự gia hạn TTL.
+    """
+    from stream.processing.recommend_store import STATE_TTL, track_key  # import muộn: tránh vòng import
+
+    ids = [track_id for track_id, meta in metadata.items() if meta.get("track") and meta.get("artist")]
+    if not ids:
+        return 0
+    pipe = client.pipeline(transaction=False)
+    for track_id in ids:
+        pipe.exists(track_key(track_id))
+    missing = [track_id for track_id, exists in zip(ids, pipe.execute()) if not exists]
+    pipe = client.pipeline(transaction=False)
+    for track_id in missing:
+        meta = metadata[track_id]
+        pipe.hset(track_key(track_id), mapping={
+            "track": meta.get("track", ""), "artist": meta.get("artist", ""),
+            "album": meta.get("album", ""), "artist_id": meta.get("artist_id", ""),
+        })
+        pipe.expire(track_key(track_id), ttl_seconds or STATE_TTL)
+    pipe.execute()
+    return len(missing)
+
+
 def load_model_scores(client, username: str, *, model: str = "als", limit: int = 100) -> dict[str, float]:
     rows = client.zrevrange(model_scores_key(username, model), 0, max(0, limit - 1), withscores=True)
     return {str(track): float(score) for track, score in rows}
