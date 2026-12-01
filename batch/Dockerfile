@@ -11,7 +11,7 @@ WORKDIR /app
 
 # Cài đặt tạm thời công cụ biên dịch cho các thư viện C-extension (confluent-kafka,...)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc libc-dev \
+    && apt-get install -y --no-install-recommends gcc libc-dev libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Cài đặt toàn bộ dependencies chung cho cả Producer và Consumer của Batch
@@ -23,6 +23,8 @@ RUN pip install --no-cache-dir -r /app/requirements.txt \
 # Copy mã nguồn module batch, danh sách users và tests
 COPY batch /app/batch
 COPY stream /app/stream
+# Celery chỉ thêm CWD vào sys.path lúc nạp app rồi gỡ ra; task import lười `stream.*` cần /app cố định trên path.
+ENV PYTHONPATH=/app
 COPY dataset/users /app/dataset/users
 COPY tests /app/tests
 

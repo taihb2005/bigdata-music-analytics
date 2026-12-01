@@ -120,3 +120,106 @@ def read_silver_rows_from_minio(storage, *, bucket: str = "silver", prefix: str 
         if downloaded == 0:
             raise FileNotFoundError(f"Silver prefix rỗng trên MinIO: s3://{bucket}/{clean_prefix}")
         return read_silver_rows(str(root))
+
+
+# ---------------------------------------------------------------------------
+# Đường đọc nhanh: đọc thẳng Delta trên MinIO (chỉ các cột cần) và gom bằng pyarrow.
+# Đường cũ (tải cả thư mục Delta về đĩa rồi to_pylist) giữ lại làm dự phòng.
+# ---------------------------------------------------------------------------
+
+MATRIX_COLUMNS = ("user_id", "track_id")
+METADATA_COLUMNS = ("track_id", "track_name", "artist_name", "album_name", "artist_id", "listened_at")
+
+
+def delta_storage_options(endpoint: str, access_key: str, secret_key: str, secure: bool) -> dict[str, str]:
+    """storage_options cho deltalake đọc MinIO qua giao thức S3."""
+    return {
+        "AWS_ENDPOINT_URL": f"{'https' if secure else 'http'}://{endpoint}",
+        "AWS_ACCESS_KEY_ID": access_key,
+        "AWS_SECRET_ACCESS_KEY": secret_key,
+        "AWS_REGION": "us-east-1",
+        "AWS_ALLOW_HTTP": "false" if secure else "true",
+    }
+
+
+def read_silver_table(path: str, columns: Iterable[str], storage_options: Mapping[str, str] | None = None):
+    """Đọc bản hiện hành của bảng Delta (local hoặc s3://) thành pyarrow.Table, chỉ các cột `columns`.
+
+    Delta log quyết định file nào còn hiệu lực, nên file đã bị thay thế không bị tải; chỉ đọc các cột cần
+    nên dung lượng tải nhỏ hơn nhiều so với tải cả thư mục.
+    """
+    from deltalake import DeltaTable
+
+    table = DeltaTable(path, storage_options=dict(storage_options) if storage_options else None)
+    return table.to_pyarrow_dataset().to_table(columns=list(columns))
+
+
+def read_silver_table_from_minio(minio_config, *, bucket: str, prefix: str, columns: Iterable[str], storage=None):
+    """Đọc Silver trên MinIO; nếu đọc thẳng qua S3 lỗi thì tải thư mục về đĩa như cách cũ."""
+    import pyarrow as pa
+
+    columns = list(columns)
+    options = delta_storage_options(minio_config.endpoint, minio_config.access_key,
+                                    minio_config.secret_key, minio_config.secure)
+    try:
+        return read_silver_table(f"s3://{bucket}/{prefix.strip('/')}", columns, options)
+    except Exception:  # noqa: BLE001 (đọc thẳng không được, ví dụ deltalake thiếu S3: dùng đường cũ)
+        if storage is None:
+            raise
+        rows = read_silver_rows_from_minio(storage, bucket=bucket, prefix=prefix)
+        return pa.Table.from_pylist([{name: row.get(name) for name in columns} for row in rows])
+
+
+def build_interaction_matrix_from_arrow(table, *, min_play_count: int = 1, weight_mode: str = "log1p") -> InteractionMatrix:
+    """Giống build_interaction_matrix nhưng gom bằng pyarrow (không tạo dict cho từng lượt nghe).
+
+    Thứ tự user/item và trọng số y hệt bản dùng dict, nên kết quả train không đổi.
+    """
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    try:
+        from scipy.sparse import csr_matrix
+    except ImportError as exc:  # pragma: no cover - exercised by environment setup
+        raise RuntimeError("Cần cài scipy để tạo user-item matrix") from exc
+    if weight_mode not in {"count", "log1p"}:
+        raise ValueError("weight_mode phải là 'count' hoặc 'log1p'")
+
+    users = pc.utf8_trim_whitespace(pc.cast(table["user_id"], pa.string()))
+    items = pc.utf8_trim_whitespace(pc.cast(table["track_id"], pa.string()))
+    pairs = pa.table({"u": users, "i": items})
+    valid = pc.and_(pc.greater(pc.fill_null(pc.utf8_length(users), 0), 0),
+                    pc.greater(pc.fill_null(pc.utf8_length(items), 0), 0))
+    grouped = pairs.filter(valid).group_by(["u", "i"]).aggregate([("u", "count")])
+    grouped = grouped.filter(pc.greater_equal(grouped["u_count"], min_play_count))
+
+    user_ids = tuple(sorted(pc.unique(grouped["u"]).to_pylist()))
+    item_ids = tuple(sorted(pc.unique(grouped["i"]).to_pylist()))
+    rows_idx = pc.index_in(grouped["u"], value_set=pa.array(user_ids, pa.string())).to_numpy(zero_copy_only=False)
+    cols_idx = pc.index_in(grouped["i"], value_set=pa.array(item_ids, pa.string())).to_numpy(zero_copy_only=False)
+    counts = grouped["u_count"].to_numpy(zero_copy_only=False).astype("float64")
+    data = np.log1p(counts) if weight_mode == "log1p" else counts
+    matrix = csr_matrix((data.astype("float32"), (rows_idx, cols_idx)),
+                        shape=(len(user_ids), len(item_ids)), dtype="float32")
+    return InteractionMatrix(matrix=matrix, user_ids=user_ids, item_ids=item_ids)
+
+
+def track_metadata_from_arrow(table, track_ids: Iterable[str]) -> dict[str, dict[str, str]]:
+    """Tên bài/nghệ sĩ/album mới nhất của các track_id cần hiển thị (để speed không bỏ bài thiếu metadata)."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    wanted = pa.array(sorted(set(track_ids)), pa.string())
+    if not len(wanted):
+        return {}
+    subset = table.filter(pc.is_in(table["track_id"], value_set=wanted)).sort_by("listened_at")
+    names = ["track_name", "artist_name", "album_name", "artist_id"]
+    latest = subset.group_by("track_id", use_threads=False).aggregate([(name, "last") for name in names])
+    meta: dict[str, dict[str, str]] = {}
+    for row in latest.to_pylist():
+        meta[row["track_id"]] = {
+            "track": row["track_name_last"] or "", "artist": row["artist_name_last"] or "",
+            "album": row["album_name_last"] or "", "artist_id": row["artist_id_last"] or "",
+        }
+    return meta

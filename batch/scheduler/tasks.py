@@ -192,15 +192,18 @@ def run_hourly_cleaning(self, trigger_time=None):
           acks_late=True, reject_on_worker_lost=True)
 def train_recommendation_models(self, models=None, top_n=None):
     """Train ALS/BPR from Silver MinIO, publish Gold artifacts, and refresh speed Redis."""
-    import time
     import tempfile
+    import time
     from pathlib import Path
 
     from batch.common.config import MinioConfig
     from batch.datalake.storage import MinioStorageClient
     from batch.gold.recommendation.interactions import (
-        build_interaction_matrix,
-        read_silver_rows_from_minio,
+        MATRIX_COLUMNS,
+        METADATA_COLUMNS,
+        build_interaction_matrix_from_arrow,
+        read_silver_table_from_minio,
+        track_metadata_from_arrow,
     )
     from batch.gold.recommendation.trainer import train_model, write_artifact
 
@@ -213,31 +216,38 @@ def train_recommendation_models(self, models=None, top_n=None):
     )
     silver_bucket = os.getenv("MINIO_SILVER_BUCKET", "silver")
     silver_root = os.getenv("MINIO_SILVER_PREFIX", "").strip("/")
-    silver_prefix = os.getenv(
-        "MINIO_RECOMMENDATION_PREFIX",
-        f"{silver_root + '/' if silver_root else ''}fact_listen",
-    )
+    silver_prefix = os.getenv("MINIO_RECOMMENDATION_PREFIX") or f"{silver_root + '/' if silver_root else ''}fact_listen"
     gold_bucket = os.getenv("MINIO_GOLD_BUCKET", "gold")
     gold_prefix = os.getenv("MINIO_GOLD_PREFIX", "recommendation").strip("/")
-    rows = read_silver_rows_from_minio(storage, bucket=silver_bucket, prefix=silver_prefix)
-    matrix = build_interaction_matrix(rows, weight_mode=os.getenv("RECOMMENDATION_WEIGHT_MODE", "log1p"))
+
+    # Đọc thẳng bản Delta hiện hành, chỉ các cột cần (không tải cả thư mục, không tạo dict cho từng dòng).
+    columns = sorted(set(MATRIX_COLUMNS) | set(METADATA_COLUMNS))
+    table = read_silver_table_from_minio(minio, bucket=silver_bucket, prefix=silver_prefix,
+                                         columns=columns, storage=storage)
+    matrix = build_interaction_matrix_from_arrow(
+        table, weight_mode=os.getenv("RECOMMENDATION_WEIGHT_MODE", "log1p"))
     if not matrix.num_users or not matrix.num_items:
         raise ValueError("Silver chưa có interaction hợp lệ để train recommendation")
 
     from redis import Redis
-    from stream.processing.model_scores import store_model_scores
+    from stream.processing.model_scores import store_model_scores, store_track_metadata
 
+    # Redis của speed có thể ở máy khác (qua Tailscale) với mật khẩu riêng.
     redis_url = os.getenv("SPEED_REDIS_URL", "redis://redis-speed:6379/0")
-    redis_client = Redis.from_url(redis_url, password=os.getenv("REDIS_PASSWORD"), decode_responses=True)
+    redis_password = os.getenv("SPEED_REDIS_PASSWORD") or os.getenv("REDIS_PASSWORD")
+    redis_client = Redis.from_url(redis_url, password=redis_password, decode_responses=True)
     redis_client.ping()
     storage.ensure_bucket(gold_bucket)
+    default_iterations = {"als": "20", "bpr": "100"}
     summaries = []
+    recommended_tracks: set[str] = set()
     with tempfile.TemporaryDirectory(prefix="recommendation-gold-") as temp_dir:
         for model_name in model_names:
-            iterations = int(os.getenv(
-                "RECOMMENDATION_ITERATIONS",
-                "100" if model_name == "bpr" else "20",
-            ))
+            iterations = int(
+                os.getenv(f"RECOMMENDATION_{model_name.upper()}_ITERATIONS")
+                or os.getenv("RECOMMENDATION_ITERATIONS")
+                or default_iterations.get(model_name, "20")
+            )
             _, output_rows = train_model(
                 matrix, model_name=model_name, factors=int(os.getenv("RECOMMENDATION_FACTORS", "64")),
                 iterations=iterations, top_n=limit,
@@ -252,5 +262,9 @@ def train_recommendation_models(self, models=None, top_n=None):
                 storage.upload_file(gold_bucket, object_name, path, content_type="application/octet-stream")
                 uploaded.append(object_name)
             store_model_scores(redis_client, output_rows, model=model_name)
-            summaries.append({"model": model_name, "rows": len(output_rows), "objects": uploaded})
-    return {"users": matrix.num_users, "items": matrix.num_items, "models": summaries}
+            recommended_tracks.update(row["track_id"] for row in output_rows)
+            summaries.append({"model": model_name, "iterations": iterations,
+                              "rows": len(output_rows), "objects": uploaded})
+    metadata_written = store_track_metadata(redis_client, track_metadata_from_arrow(table, recommended_tracks))
+    return {"users": matrix.num_users, "items": matrix.num_items, "listens": table.num_rows,
+            "metadata_written": metadata_written, "models": summaries}

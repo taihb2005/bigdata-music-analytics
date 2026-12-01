@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 
-from .interactions import build_interaction_matrix, read_silver_rows
+from .interactions import MATRIX_COLUMNS, build_interaction_matrix_from_arrow, read_silver_table
 from .trainer import train_model, write_artifact
 
 
@@ -19,8 +19,8 @@ def main() -> None:
     parser.add_argument("--weight-mode", choices=("count", "log1p"), default="log1p")
     args = parser.parse_args()
 
-    rows = read_silver_rows(args.input)
-    matrix = build_interaction_matrix(rows, weight_mode=args.weight_mode)
+    table = read_silver_table(args.input, MATRIX_COLUMNS)
+    matrix = build_interaction_matrix_from_arrow(table, weight_mode=args.weight_mode)
     iterations = args.iterations if args.iterations is not None else (20 if args.model == "als" else 100)
     _, recommendations = train_model(
         matrix, model_name=args.model, factors=args.factors, iterations=iterations,
