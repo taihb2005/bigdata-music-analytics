@@ -66,7 +66,9 @@ class FakeRedis:
 
     def exists(self, key):
         self._check()
-        return 1 if self._alive(key) else 0
+        # Như Redis thật: EXISTS đúng với mọi kiểu khóa (chuỗi, hash, zset, list).
+        alive = self._alive(key) or bool(self.hashes.get(key)) or bool(self.zsets.get(key)) or bool(self.lists.get(key))
+        return 1 if alive else 0
 
     def expire(self, key, seconds):
         self.expires[key] = self.now + seconds
@@ -97,6 +99,34 @@ class FakeRedis:
         for member, score in mapping.items():
             if not gt or member not in bucket or score > bucket[member]:
                 bucket[member] = score
+
+    def zrangebyscore(self, key, low, high, withscores=False):
+        items = sorted(((m, s) for m, s in self.zsets.get(key, {}).items() if float(low) <= s <= float(high)),
+                       key=lambda kv: (kv[1], kv[0]))
+        return items if withscores else [m for m, _ in items]
+
+    def zremrangebyrank(self, key, start, end):
+        """Xóa theo thứ hạng TĂNG dần (như Redis); chỉ số âm tính từ cuối."""
+        items = sorted(self.zsets.get(key, {}).items(), key=lambda kv: (kv[1], kv[0]))
+        n = len(items)
+        start, end = (start + n if start < 0 else start), (end + n if end < 0 else end)
+        if n == 0 or start > end or start >= n or end < 0:
+            return 0
+        drop = items[max(0, start):min(n - 1, end) + 1]
+        for member, _ in drop:
+            del self.zsets[key][member]
+        return len(drop)
+
+    def zremrangebyscore(self, key, low, high):
+        bucket = self.zsets.get(key, {})
+        drop = [m for m, s in bucket.items() if float(low) <= s <= float(high)]
+        for member in drop:
+            del bucket[member]
+        return len(drop)
+
+    def zrem(self, key, *members):
+        bucket = self.zsets.get(key, {})
+        return sum(bucket.pop(member, None) is not None for member in members)
 
     def zscore(self, key, member):
         return self.zsets.get(key, {}).get(member)

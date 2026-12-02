@@ -1,10 +1,14 @@
 # Kiến trúc tổng quan và thỏa thuận tích hợp batch – speed
 
-Cập nhật: 2026-11-13. Tài liệu này mô tả kiến trúc chung của project và những điểm nhóm batch và nhóm speed phải dùng giống nhau.
+Cập nhật: 2026-11-27. Tài liệu này mô tả kiến trúc chung của project và những điểm nhóm batch và nhóm speed phải dùng giống nhau.
 
 **Đã chốt:** producer của nhóm batch (`batch/bronze/producer/`) là **nguồn dữ liệu vào duy nhất**. Producer cũ của speed (`stream/producer/produce_scrobbles.py`) ngừng dùng cho dữ liệu thật. Trong compose, nó đã chuyển sang profile `legacy`, nên mặc định không chạy.
 
-Mục 6 là các câu hỏi chưa có câu trả lời. Mỗi câu kèm một phương án đề xuất.
+**Đã chốt:** mỗi layer trả lời một nhóm câu hỏi riêng, **không cộng số với nhau**:
+- **Speed:** phân tích thời gian thực (đang nghe gì, top 5 phút → 24 giờ, hôm nay).
+- **Batch:** phân tích theo ngày trong tuần (thói quen nghe theo `dow`, `hour`).
+
+Vì vậy không cần mốc T để ghép hai view (mục 5). Mục 6 là các câu hỏi chưa có câu trả lời, mỗi câu kèm một phương án đề xuất; mục 7 có danh sách cần chốt theo thứ tự ưu tiên.
 
 ---
 
@@ -14,9 +18,9 @@ Project theo kiến trúc **Lambda**:
 
 - **Một nguồn vào:** producer → Kafka.
 - **Hai nhánh xử lý song song:**
-  - **Batch:** chậm, tính lại trên toàn bộ lịch sử, cho kết quả chính xác.
-  - **Speed:** nhanh, chỉ tính phần dữ liệu mới, cho kết quả tạm thời.
-- **Tầng serving** ghép kết quả của hai nhánh rồi trả cho người dùng.
+  - **Batch:** chậm, tính trên toàn bộ lịch sử. Phụ trách phân tích theo ngày trong tuần.
+  - **Speed:** nhanh, chỉ tính phần dữ liệu mới. Phụ trách phân tích thời gian thực.
+- **Tầng serving** trả kết quả của hai nhánh qua cùng một API, **song song** chứ không cộng số (mục 5).
 
 ```mermaid
 flowchart LR
@@ -31,13 +35,13 @@ flowchart LR
 
     subgraph BATCH[Batch layer - nhóm batch]
         C[batch-consumer<br/>micro-batch theo partition] --> BR[(MinIO bucket bronze<br/>events/*.jsonl.gz)]
-        BR -.chưa có.-> SV[(Silver<br/>fact_listen, dim_*)]
-        SV -.chưa có.-> SB[Spark batch]
-        SB -.chưa có.-> BV[(Batch view)]
+        BR --> SV[(Silver Delta Lake<br/>delta-rs MERGE)]
+        SV --> SB[Spark SQL batch]
+        SB --> BV[(Gold Parquet<br/>MinIO)]
     end
 
     subgraph SPEED[Speed layer - nhóm speed]
-        SS[Spark Structured Streaming<br/>micro-batch 10s] --> RV[(Redis<br/>realtime view)]
+        SS[Spark Structured Streaming<br/>micro-batch 10s] --> RV[(Redis riêng của speed<br/>realtime view)]
         SS --> HB[(HBase<br/>fact_listen)]
     end
 
@@ -47,7 +51,7 @@ flowchart LR
     DEMO --> SS
 
     subgraph SERVE[Serving]
-        API[API HTTP<br/>ghép batch view + realtime view theo mốc T]
+        API[API HTTP<br/>trả song song batch view và realtime view]
     end
 
     BV -.-> API
@@ -64,10 +68,10 @@ Nét đứt là phần chưa làm hoặc phải sửa.
 | Kafka | chung | `docker/kafka.yml` | **Có.** Một broker cho cả project. |
 | Consumer Kafka → MinIO Bronze | batch | `batch/bronze/consumer/`, `batch/datalake/` | **Có.** Mục 2, bước 4. |
 | Silver | batch | `batch/silver/` | **Có.** Bronze → Silver trên Delta Lake. |
-| Spark batch, batch view | batch | — | **Chưa có.** Nhóm batch bổ sung mục 4.1. |
+| Gold | batch | `batch/gold/spark_job.py` | Spark SQL đọc Silver và xuất các bảng Gold dưới dạng Parquet. |
 | Spark speed layer, Redis, HBase | speed | `stream/processing/`, `stream/storage/`, `stream/common/bronze_event.py` | **Có.** Đọc `events.bronze.lastfm` và `events.demo.lastfm`. |
-| Metadata worker/sink của speed | speed | `stream/metadata/` | Có, nhưng message batch đã kèm metadata nên chỉ còn phục vụ event định dạng cũ. Có thể tắt. |
-| API serving | speed (tạm) | `stream/api/server.py` | Có. Mới đọc dữ liệu của speed. |
+| Metadata worker/sink của speed | speed | `stream/metadata/` | Chỉ phục vụ event định dạng cũ (message batch đã kèm metadata). Mặc định tắt (profile `legacy`). |
+| API serving | speed (tạm) | `stream/api/server.py` | Có. Mới đọc dữ liệu của speed; cần thêm endpoint đọc batch view (mục 5). |
 | Hạ tầng | chung | `docker-compose.yml` (gốc) gọi `docker/docker-compose.network.yml`, `docker/kafka.yml`, `batch/docker-compose.yml` | `docker compose config` chạy được. Mặc định 14 service; thêm `replay` (profile `replay`) và `scrobble-producer` (profile `legacy`) khi cần. |
 
 ---
@@ -86,13 +90,13 @@ Nét đứt là phần chưa làm hoặc phải sửa.
    - Upload lên MinIO dưới dạng `.tmp`, rồi copy sang tên chính thức và xóa `.tmp`. **Chỉ sau đó** mới commit offset. Đây là at-least-once: có thể có bản ghi trùng, nên tầng Silver phải khử trùng theo `event_id`.
    - Đường dẫn object: `bronze/events/events_p{partition}_{offset_đầu}_{offset_cuối}_{unix_giây}.jsonl.gz`.
    - Message sai schema bị đưa vào DLQ. File `.tmp` bị bỏ dở quá 24 giờ thì tự dọn.
-5. **Batch, Silver và batch view:** chưa có (mục 4.1).
+5. Celery chạy tác vụ Silver ở phút 30 và ghi Delta bằng delta-rs. Worker Gold kiểm tra phiên bản Silver mỗi 900 giây và dùng Spark SQL xuất Parquet (mục 4.1).
 6. **Speed** (`stream/`):
-   - Spark Structured Streaming đọc **cùng topic** với nhóm batch, cộng thêm `events.demo.lastfm`. Offset do checkpoint riêng quản lý (`spark-speed-layer-v5`), cứ 10 giây một micro-batch.
+   - Spark Structured Streaming đọc **cùng topic** với nhóm batch, cộng thêm `events.demo.lastfm`. Offset do checkpoint riêng quản lý (`spark-speed-layer-v6`), cứ 10 giây một micro-batch.
    - Username lấy từ `user_profile.name`. Thời lượng bài và tag lấy thẳng từ message, không gọi Last.fm.
    - Khử trùng theo `event_id` bằng Redis, cập nhật realtime view trên Redis, và ghi `fact_listen` vào HBase.
    - Dữ liệu giả (replay) ghi vào `events.demo.lastfm`. Batch consumer không đọc topic này, nên dữ liệu giả không lẫn vào Bronze.
-7. **Serving.** API đọc batch view cho phần dữ liệu trước mốc T, cộng realtime view cho phần từ T trở đi (mục 5).
+7. **Serving.** Một API trả hai nhóm kết quả riêng: phân tích thời gian thực từ Redis/HBase của speed, và phân tích theo ngày trong tuần từ batch view (mục 5).
 
 ---
 
@@ -109,7 +113,7 @@ Nét đứt là phần chưa làm hoặc phải sửa.
 | Topic demo | `events.demo.lastfm`: producer batch chế độ `--demo` (`source = demo`) và replay của speed (`source = replay`). Speed đọc, batch consumer không đọc. |
 | Key | username Last.fm |
 | Value | một event JSON UTF-8 theo schema mục 3.2 |
-| Consumer | Batch dùng group `batch-bronze-consumer`. Speed do Spark quản offset qua checkpoint `spark-speed-layer-v5`. Hai bên độc lập. |
+| Consumer | Batch dùng group `batch-bronze-consumer`. Speed do Spark quản offset qua checkpoint `spark-speed-layer-v6`. Hai bên độc lập. |
 | Lưu giữ (retention) | Chưa đặt, đang dùng mặc định của Kafka (7 ngày). Đủ nếu consumer batch không ngừng lâu hơn thế. |
 
 ### 3.2. Schema message
@@ -184,47 +188,41 @@ Hàm ánh xạ là `to_fact_listen` trong `stream/common/fact_listen.py`, đã l
 
 ## 4. Batch view và realtime view
 
-### 4.1. Batch view (nhóm batch bổ sung)
+### 4.1. Batch Silver và Gold
 
-Tầng Silver đã có code ở `batch/silver/` (ghi Delta Lake), nhưng mục này chưa cập nhật theo code đó. Cần ghi rõ:
+Silver dùng delta-rs để ghi bảng Delta vào `SILVER_BASE_PATH` và `QUALITY_BASE_PATH`. Bảng `processed_files` theo dõi `(pipeline_version, source_uri, object_version)` để bỏ qua file đã hoàn tất.
 
-- **Silver:**
-  - Định dạng: Delta hay Iceberg (`docs/batch_pipeline.md` có nhắc cả hai).
-  - Bucket và đường dẫn trên MinIO.
-  - Cách phân vùng: đề xuất theo `listened_date`.
-  - Khử trùng theo `event_id`.
-- **Spark batch đọc Bronze thế nào.** Tên file Bronze chỉ có partition Kafka, offset và thời điểm ghi, **không** chia theo ngày. Nên mỗi lần chạy phải đọc lại toàn bộ, hoặc phải tự lưu danh sách file đã xử lý.
-- **Batch tính ra những gì:** ví dụ thống kê user theo ngày, top bài/nghệ sĩ/album, thói quen theo `dow`/`hour`, gợi ý dài hạn.
-- **Batch view lưu ở đâu:** đề xuất HBase, bảng riêng có tiền tố `batch_`. Kèm row key và các cột.
-- **Lịch chạy** của batch.
+Gold dùng Spark SQL đọc một phiên bản Delta cố định, xuất 5 bảng phân bố giờ/thứ/loại ngày và 7 bảng thể loại lên MinIO, mặc định `gold/batch_analysis/<run_id>/`. Manifest v4 được ghi sau cùng; API đọc cả các run v2/v3 cũ. Gold chạy mỗi `GOLD_INTERVAL_SECONDS` (mặc định 900), bỏ qua nếu phiên bản Silver chưa đổi.
+
+Worker Gold chạy Spark 3.5.6 với Delta 3.3.3, mặc định `local[2]`. [Hướng dẫn chạy Gold với Spark](spark_batch.md)
 
 ### 4.2. Realtime view (speed, đã có)
 
 | Dữ liệu | Nơi lưu | Thời gian giữ |
 |---|---|---|
 | Thống kê user theo ngày: lượt nghe, thời lượng, top bài/nghệ sĩ/album | Redis `analytics:v2:*` theo `listened_date` | 30 ngày |
-| Thống kê toàn thời gian của user | Redis | 90 ngày từ lần nghe cuối. **Không đem cộng với batch** (mục 5). |
+| Thống kê cộng dồn của user (trong code gọi là "toàn thời gian") | Redis | 90 ngày từ lần nghe cuối, nên thực chất là "gần đây". Hiển thị với nhãn gần đây, không trình bày như số liệu dài hạn. |
 | Danh sách lượt nghe gần nhất | Redis | giới hạn theo số lượng |
 | Top-K toàn cục 5 phút → 24 giờ | Redis | theo cửa sổ |
-| `fact_listen` và event thô | HBase `fact_listen`, `music_scrobble_events` | **Không có TTL**: giữ mọi event speed từng nhận. Cần chốt: đặt TTL cho hai bảng này (ví dụ 30 ngày, bằng thời gian giữ khóa theo ngày), hay để chúng phình theo thời gian. Lưu ý giới hạn lưu trữ 100 MB của Last.fm (`README.md`). |
+| `fact_listen`, event thô, event đến muộn, snapshot theo ngày | HBase `fact_listen`, `music_scrobble_events`, `music_late_events`, `music_user_metrics_realtime` | TTL 30 ngày tính từ lúc ghi (`HBASE_EVENT_TTL_DAYS`), bằng thời gian giữ khóa theo ngày trên Redis. Lịch sử dài hạn nằm ở batch. |
 
 ---
 
-## 5. Ghép hai view: mốc T
+## 5. Phân chia phân tích và serving
 
-**T** là ranh giới: batch đã tính xong mọi lượt nghe có `listened_at` < T, còn speed lo phần ≥ T.
+Hai layer trả lời hai nhóm câu hỏi khác nhau, nên **không ghép số**:
 
-```
- ──────────────────────────────┼─────────────────────────────┤
- |<── batch view (đã tính) ───>|<── realtime view (speed) ──>|
-                               T                         hiện tại
-```
+| | Speed (thời gian thực) | Batch (theo ngày trong tuần) |
+|---|---|---|
+| Câu hỏi | Đang nghe gì, vừa nghe gì; top bài/nghệ sĩ/album 5 phút → 24 giờ; hôm nay nghe bao nhiêu | Thói quen nghe theo thứ và giờ; mỗi thứ trong tuần hay nghe gì |
+| Dữ liệu | Redis `redis-speed`, HBase `fact_listen` (30 ngày) | Batch view (mục 4.1), tính từ Silver |
+| Độ tươi | Khoảng 10 giây sau khi message vào Kafka; độ trễ đầu-cuối 1–2 giờ do producer lấy theo giờ (mục 6 vấn đề 3), demo bằng replay dữ liệu thật | Theo lịch chạy của batch |
+| Endpoint | `/users/<u>/analytics`, `/trend`, `/events`, `/global/top` (đã có) | Ví dụ `/users/<u>/weekly` (cần thêm) |
 
-- **T là ranh giới ngày, 00:00 UTC.** Batch tính trọn ngày, nên khớp với các khóa theo ngày của speed.
-- **Batch ghi T khi chạy xong**, vào khóa Redis `analytics:v2:batch:watermark`. Giá trị là ngày cuối cùng đã tính xong (`YYYY-MM-DD`). Chỉ ghi **sau khi** batch view đã ghi xong toàn bộ.
-- **API tính:** kết quả = batch view (các ngày ≤ T) + tổng các khóa ngày của speed (các ngày > T).
-- **Thống kê toàn thời gian** của speed chỉ dùng tạm khi chưa có batch view. Khi đã có thì bỏ, vì khóa này cộng dồn cả phần trước T nên ghép vào sẽ đếm hai lần.
-- **Batch không được chậm quá 30 ngày** (thời gian giữ khóa theo ngày của speed). Nếu chậm hơn sẽ có khoảng trống.
+- **Không có mốc T.** Mốc T chỉ cần khi một con số được cộng từ cả hai layer (ví dụ tổng lượt nghe tới bây giờ). Không có chỉ số nào như vậy, nên không cần khóa watermark và không có nguy cơ đếm hai lần.
+- **Serving vẫn có:** một API trả cả hai nhóm kết quả. Trong báo cáo ghi rõ đây là lựa chọn có chủ đích: mỗi layer phụ trách một nhóm câu hỏi, tầng serving trả song song.
+- **Nếu sau này cần một chỉ số ghép** thì mới thêm mốc T: batch ghi ngày cuối đã tính xong vào `redis-speed`, API lấy batch view cho các ngày ≤ T cộng khóa ngày của speed cho các ngày > T.
+- **Cần chốt:** batch view lưu ở đâu, định dạng ra sao (mục 4.1), và ai viết endpoint đọc batch view.
 
 ---
 
@@ -233,13 +231,13 @@ Tầng Silver đã có code ở `batch/silver/` (ghi Delta Lake), nhưng mục n
 | # | Vấn đề | Đề xuất |
 |---|---|---|
 | 1 | ~~**Vẫn có hai producer.**~~ **Đã xử lý:** `scrobble-producer` chuyển sang profile `legacy`, và Spark đã đọc `events.bronze.lastfm`. | Không bật profile `legacy` cùng lúc với producer batch. |
-| 2 | **Redis dùng chung db 0.** Sau khi gộp compose chỉ còn một Redis. Celery dùng db 0 (broker) và db 1 (kết quả). Speed cũng dùng `redis://redis:6379/0`, với `maxmemory 512mb` + `noeviction`. Hàng đợi Celery và realtime view cùng nằm trong db 0, cùng chịu một giới hạn bộ nhớ. | Đổi speed sang db 2, hoặc tách hai instance Redis (một cho Celery, một cho realtime view). Tôi khuyên tách hai instance: Redis đầy thì speed báo lỗi ghi, nhưng Celery không bị kẹt theo. |
-| 3 | **Độ trễ của speed thành 1–2 giờ.** Producer chỉ lấy trọn giờ trước nó, nên một lượt nghe lúc 07:05 phải đến khoảng 08:00 mới vào Kafka. Như vậy speed không còn gần realtime. | Cho producer chạy theo cửa sổ ngắn hơn (ví dụ 5 phút). Phải sửa `batch/bronze/producer/window.py` (hiện bắt buộc tròn giờ) và lịch trong `batch/scheduler/celery_app.py`. Nếu nhóm chấp nhận trễ theo giờ thì ghi rõ trong báo cáo. |
+| 2 | ~~**Redis dùng chung db 0.**~~ **Đã xử lý:** speed dùng Redis riêng `redis-speed` (cổng host 6380), `redis` chỉ còn cho Celery. Trước đó: sau khi gộp compose chỉ còn một Redis. Celery dùng db 0 (broker) và db 1 (kết quả). Speed cũng dùng `redis://redis:6379/0`, với `maxmemory 512mb` + `noeviction`. Hàng đợi Celery và realtime view cùng nằm trong db 0, cùng chịu một giới hạn bộ nhớ. | Đổi speed sang db 2, hoặc tách hai instance Redis (một cho Celery, một cho realtime view). Tôi khuyên tách hai instance: Redis đầy thì speed báo lỗi ghi, nhưng Celery không bị kẹt theo. |
+| 3 | **Độ trễ của speed 1–2 giờ.** **Chốt cho đợt báo cáo:** giữ producer theo giờ; demo thời gian thực bằng replay các lần chạy thật của producer (`replay-real`, dữ liệu trong `data/producer/runs/`, thời điểm dời về hiện tại). Producer chỉ lấy trọn giờ trước nó, nên một lượt nghe lúc 07:05 phải đến khoảng 08:00 mới vào Kafka; speed tự xử lý trong khoảng 10 giây. | Báo cáo ghi rõ: độ trễ xử lý của speed ~10 giây, độ trễ đầu-cuối do chu kỳ một giờ của producer, demo dùng replay dữ liệu thật. Sau báo cáo: rút cửa sổ producer xuống khoảng 5 phút (`batch/bronze/producer/window.py`, lịch trong `batch/scheduler/celery_app.py`), tính cùng vấn đề 5. |
 | 4 | **Scrobble đến muộn bị bỏ sót.** Last.fm nhận scrobble muộn (nghe offline, client gửi sau), mà cửa sổ đã đóng thì không bao giờ lấy lại. | Mỗi lần chạy lấy chồng lên cửa sổ trước (ví dụ thêm 1 giờ về trước). Trùng lặp thì khử bằng `event_id` ở cả hai layer. |
 | 5 | **Số request Last.fm.** Mỗi scrobble tốn khoảng 3 request metadata, kèm username, và cache chỉ sống trong một job. Với 406 user và 1 worker (`--concurrency=1`) ở mức 0,4 giây/request, một vòng có thể không xong trong một giờ. | Gọi metadata **không kèm username** (dùng chung giữa các user), cache giữa các job (Redis), mặc định không lưu `wiki`/`bio`/danh sách bài của album. Cần đo thực tế với đủ số user. |
 | 6 | **File Bronze nhỏ.** Compose đặt `BATCH_FLUSH_INTERVAL_SECONDS=60`. Lượng dữ liệu theo giờ ít, nên mỗi phút một file chỉ vài KB, trái với mục tiêu 128–256 MB trong `docs/batch_pipeline.md`. | Để mặc định 1800 giây hoặc lâu hơn khi chạy thật. Dùng 60 giây chỉ cho demo. |
 | 7 | **Cấu hình chưa ghim, cổng mở rộng:** Kafka `apache/kafka:latest`, MinIO dùng image cá nhân `taihb2005/minio:1.0.0` với mật khẩu mặc định ghi sẵn trong compose. Kafka (9092), MinIO (9000, 9001) và Redis (6379) mở ra mọi địa chỉ của máy, trong khi Kafka không có xác thực. Kafka cũng không còn giới hạn bộ nhớ như bản cũ của speed. | Ghim phiên bản Kafka (bản cũ của speed dùng `3.8.0`). Dùng image chính thức `minio/minio`. Bắt buộc đặt mật khẩu trong `.env`. Đổi cổng về `127.0.0.1:...` và đặt lại `mem_limit` cho Kafka. |
-| 8 | **Gợi ý bài nghe tiếp** chưa làm. | Speed dùng `artist_metadata.similar` có sẵn trong message cộng với `track.getSimilar` (cache dùng chung). Batch cung cấp gu dài hạn để xếp hạng lại. |
+| 8 | **Gợi ý bài hát (ALS, BPR).** **Đã chốt:** batch train ALS/BPR và gợi ý theo giờ/ngày/tuần; speed gợi ý theo bài user vừa nghe. **Speed đã có** đồ thị "nghe cùng nhau" cập nhật mỗi micro-batch và `GET /users/<u>/recommendations` (`stream/processing/recommend_store.py`). | **Cần chốt với batch:** xuất item factors của BPR/ALS vào Gold (ví dụ `gold/recsys/<run>/item_factors.parquet`: `track_id`, `vector`, `model`, `trained_at`, kèm `_manifest.json`), dùng `track_id` chung. Speed cộng điểm mô hình vào cùng công thức (tham số `factor_scores`). |
 
 ---
 
@@ -248,24 +246,34 @@ Tầng Silver đã có code ở `batch/silver/` (ghi Delta Lake), nhưng mục n
 ### Nhóm speed
 
 Đã xong:
-- Spark đọc `events.bronze.lastfm` và `events.demo.lastfm` thay cho `scrobble.raw`, bootstrap `kafka:9094`, checkpoint mới `spark-speed-layer-v5`.
+- Spark đọc `events.bronze.lastfm` và `events.demo.lastfm` thay cho `scrobble.raw`, bootstrap `kafka:9094`, checkpoint `spark-speed-layer-v6`.
 - Đọc user từ `user_profile.name`. Khử trùng theo `event_id` của message. Lấy `duration_ms` và `tags` từ message (mục 3.5), không gửi `metadata.request` cho message batch.
 - `stream/common/fact_listen.py` làm theo mục 3.5. `event_id` không còn tính lại; công thức cũ trong `ids.py` chỉ còn cho producer cũ.
 - "Đến muộn" với message batch tính từ `trigger_time`.
 - `scrobble-producer` chuyển sang profile `legacy`. Replay ghi vào `events.demo.lastfm`.
 - Test: `tests/test_bronze_event.py`.
+- Redis riêng `redis-speed` cho speed (mục 6, vấn đề 2).
+- `gen_sample_events` sinh message schema "1.0" của batch; replay dời thời gian và tính lại `event_id` theo công thức producer (`tests/test_sample_events.py`).
+- Metadata worker/sink chuyển sang profile `legacy`.
+- TTL 30 ngày cho các bảng HBase tăng theo thời gian (`tests/test_hbase_ttl.py`).
 
 Còn lại:
-- Đổi db Redis hoặc tách instance (mục 6, vấn đề 2).
-- `gen_sample_events` vẫn sinh event định dạng cũ. Speed vẫn xử lý được, nhưng nên chuyển sang schema batch để demo giống dữ liệu thật.
-- Tắt hoặc bỏ metadata worker/sink nếu không còn dùng event định dạng cũ.
-- API đọc mốc T và ghép với batch view (mục 5).
+- Endpoint đọc batch view theo ngày trong tuần (ví dụ `/users/<u>/weekly`), sau khi batch chốt nơi lưu và định dạng (mục 5).
+- Hiển thị thống kê cộng dồn của user với nhãn "gần đây (90 ngày)" (mục 4.2).
 
 ### Nhóm batch
 
-- Silver, Spark batch và batch view (mục 4.1). Dùng chung `ids.py`.
+- Gold dùng Spark SQL để tổng hợp báo cáo từ Silver (mục 4.1).
 - Ghi mốc T theo mục 5.
 - Trả lời các vấn đề 3–7 ở mục 6. Sửa lệnh trong `docs/schemas.md`.
+
+### Cần chốt giữa hai nhóm (theo thứ tự ưu tiên)
+
+1. **Batch view** (mục 4.1 và 5): chỉ số theo ngày trong tuần, nơi lưu, định dạng, lịch chạy, và ai viết endpoint đọc.
+2. **Độ trễ của producer** (mục 6, vấn đề 3): đã chốt tạm cho báo cáo (giữ theo giờ, demo bằng replay dữ liệu thật). Sau báo cáo mới rút cửa sổ.
+3. **Scrobble đến muộn** (vấn đề 4): lấy chồng cửa sổ trước.
+4. **Số request Last.fm** (vấn đề 5): đo một vòng với đủ số user; giảm user hoặc cache metadata nếu không kịp.
+5. **Hạ tầng dùng chung** (vấn đề 7): ghim phiên bản Kafka, image MinIO chính thức, cổng `127.0.0.1`, retention của Kafka (speed chỉ dựng lại được realtime view từ dữ liệu Kafka còn giữ).
 
 ### Chung
 

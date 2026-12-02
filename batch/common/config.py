@@ -8,30 +8,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from dotenv import load_dotenv
+from common.env import PROJECT_ROOT, load_env
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_USERS_FILE = PROJECT_ROOT / "dataset" / "users" / "showoffs_all_users.json"
 
 
 # ==============================================================================
 # 0. Tiện ích nạp môi trường & chuyển đổi kiểu dữ liệu
 # ==============================================================================
-def load_env(path: Path | None = None) -> None:
-    """Nạp các biến môi trường từ file .env theo thứ tự ưu tiên: root -> batch -> docker."""
-    if path is not None and path.exists():
-        load_dotenv(dotenv_path=path)
-        return
-
-    for env_path in (
-        PROJECT_ROOT / ".env",
-        PROJECT_ROOT / "batch" / ".env",
-        PROJECT_ROOT / "docker" / ".env",
-    ):
-        if env_path.exists():
-            load_dotenv(dotenv_path=env_path)
-
-
 load_env()
 
 
@@ -492,6 +476,7 @@ class BatchSilverConfig:
     minio_silver_prefix: str = ""
     push_include_quality: bool = True
     push_force: bool = False
+    reprocess_all: bool = False
 
     def __init__(
         self,
@@ -510,6 +495,7 @@ class BatchSilverConfig:
         minio_silver_prefix: str = "",
         push_include_quality: bool = True,
         push_force: bool = False,
+        reprocess_all: bool = False,
         *,
         minio_endpoint: str | None = None,
         minio_access_key: str | None = None,
@@ -533,6 +519,7 @@ class BatchSilverConfig:
         self.minio_silver_prefix = str(minio_silver_prefix).strip("/")
         self.push_include_quality = push_include_quality
         self.push_force = push_force
+        self.reprocess_all = reprocess_all
 
         if minio_endpoint is not None:
             ep, sec = sanitize_minio_endpoint(minio_endpoint, minio_secure)
@@ -617,6 +604,7 @@ class BatchSilverConfig:
             minio_silver_prefix=os.getenv("MINIO_SILVER_PREFIX", "").strip("/"),
             push_include_quality=_env_bool("SILVER_PUSH_INCLUDE_QUALITY", True),
             push_force=_env_bool("SILVER_PUSH_FORCE", False),
+            reprocess_all=_env_bool("SILVER_REPROCESS_ALL", False),
         )
         cfg.storage.apply_args(args, bucket_arg="bronze_bucket", prefix_arg="bronze_prefix")
         _apply_cli_overrides(
@@ -641,4 +629,6 @@ class BatchSilverConfig:
                 cfg.push_include_quality = False
             if getattr(args, "force", None) is True:
                 cfg.push_force = True
+            if getattr(args, "reprocess_all", None) is True:
+                cfg.reprocess_all = True
         return cfg

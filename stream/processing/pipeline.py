@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from stream.common.bronze_event import adapt_event, embedded_duration_ms, is_bronze_event
+from common.bronze_event import adapt_event, embedded_duration_ms, is_bronze_event
 from stream.common.metadata_common import build_metadata_requests, metadata_cache_key
 from stream.processing.realtime_store import (
     analytics_values,
@@ -28,6 +28,7 @@ from stream.processing.realtime_store import (
     update_args,
     update_global_windows,
 )
+from stream.processing.recommend_store import update_recommendation_state
 
 
 @dataclass
@@ -44,6 +45,8 @@ class PipelineConfig:
     metadata_sources: tuple[str, ...] = ("lastfm",)  # rỗng = mọi nguồn
     # Message batch đã kèm metadata: dùng luôn, không gửi metadata.request (không tốn request Last.fm).
     use_embedded_metadata: bool = True
+    # Cập nhật đồ thị "nghe cùng nhau" cho gợi ý thời gian thực (stream/processing/recommend_store.py).
+    recommendations: bool = True
 
 
 PENDING_TTL = 7 * 86400
@@ -162,6 +165,8 @@ def process_events(
                 touched[(values["username"], values["day"])] = keys
                 if cfg.global_windows:
                     update_global_windows(redis_client, values)
+                if cfg.recommendations and update_recommendation_state(redis_client, values):
+                    stats["rec_updates"] += 1
                 if track_request is not None and track_is_pending:
                     pending_key = duration_pending_key(track_request["request_id"])
                     pipeline = redis_client.pipeline()

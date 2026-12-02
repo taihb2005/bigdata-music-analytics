@@ -6,9 +6,9 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
-from stream.common.bronze_event import event_username
-from stream.common.fact_listen import FACT_LISTEN_FIELDS, to_fact_listen
-from stream.common.ids import user_key
+from common.bronze_event import event_username
+from common.fact_listen import FACT_LISTEN_FIELDS, to_fact_listen_stream as to_fact_listen
+from common.ids import user_key
 from stream.common.metadata_common import build_metadata_requests
 
 
@@ -26,6 +26,36 @@ TABLE_FAMILIES: dict[str, dict[str, dict[str, Any]]] = {
     "music_late_events": {"event": {}, "control": {}},
     "music_metadata_failures": {"request": {}, "error": {}, "control": {}},
 }
+
+# Bảng tăng theo thời gian (mỗi lượt nghe / mỗi user-ngày một dòng) có TTL; bảng profile, metadata, stats chỉ
+# tăng theo số user/bài nên giữ mãi. Lịch sử dài hạn nằm ở batch (Silver), speed chỉ cần dữ liệu gần đây.
+# TTL của HBase tính từ lúc ghi cell (không phải lúc nghe). Mặc định 30 ngày, bằng thời gian giữ khóa theo
+# ngày trên Redis; đổi bằng HBASE_EVENT_TTL_DAYS (0 = không TTL).
+TTL_TABLES = ("music_scrobble_events", "fact_listen", "music_late_events", "music_user_metrics_realtime")
+NO_TTL = 2_147_483_647  # giá trị HBase dùng cho TTL => 'FOREVER'
+
+
+def event_ttl_seconds() -> int:
+    days = int(os.getenv("HBASE_EVENT_TTL_DAYS", "30"))
+    return days * 86400 if days > 0 else NO_TTL
+
+
+def table_families(ttl_seconds: int | None = None) -> dict[str, dict[str, dict[str, Any]]]:
+    """TABLE_FAMILIES kèm time_to_live cho các bảng trong TTL_TABLES."""
+    ttl = event_ttl_seconds() if ttl_seconds is None else ttl_seconds
+    return {
+        table: {
+            family: ({**options, "time_to_live": ttl} if table in TTL_TABLES and ttl != NO_TTL else dict(options))
+            for family, options in families.items()
+        }
+        for table, families in TABLE_FAMILIES.items()
+    }
+
+
+def ttl_alter_commands(table: str, families: list[str], ttl_seconds: int) -> list[str]:
+    """Lệnh hbase shell đổi TTL của bảng đã tồn tại (Thrift/happybase không hỗ trợ alter)."""
+    ttl = "'FOREVER'" if ttl_seconds == NO_TTL else str(ttl_seconds)
+    return [f"alter '{table}', {{NAME => '{family}', TTL => {ttl}}}" for family in sorted(families)]
 
 
 def _bytes(value: Any) -> bytes:
@@ -92,23 +122,42 @@ class HBaseStore:
             autoconnect=True,
         )
 
-    def ensure_tables(self) -> None:
-        """Tạo bảng mới và phát hiện column family còn thiếu ở bảng cũ."""
+    def ensure_tables(self) -> list[str]:
+        """Tạo bảng mới (kèm TTL) và kiểm tra bảng cũ.
+
+        Bảng cũ thiếu column family thì báo lỗi. Bảng cũ có TTL khác cấu hình thì KHÔNG tự sửa được qua
+        Thrift: trả về (và in ra) các lệnh `alter` cần chạy trong hbase shell.
+        """
+        ttl = event_ttl_seconds()
+        wanted = table_families(ttl)
         existing = {name.decode("utf-8") for name in self.connection.tables()}
-        for table_name, families in TABLE_FAMILIES.items():
+        alter: list[str] = []
+        for table_name, families in wanted.items():
             if table_name not in existing:
                 self.connection.create_table(table_name, families)
                 continue
+            descriptors = self.connection.table(table_name).families() or {}
             actual = {
-                name.decode("utf-8").rstrip(":")
-                for name in self.connection.table(table_name).families()
+                (name.decode("utf-8") if isinstance(name, bytes) else str(name)).rstrip(":"): options or {}
+                for name, options in (descriptors.items() if isinstance(descriptors, dict) else
+                                      ((item, {}) for item in descriptors))
             }
-            missing = set(families) - actual
+            missing = set(families) - set(actual)
             if missing:
                 names = ", ".join(sorted(missing))
                 raise RuntimeError(
                     f"Bảng HBase {table_name} thiếu column family: {names}"
                 )
+            if table_name in TTL_TABLES:
+                wrong = [
+                    family for family in families
+                    if "time_to_live" in actual[family] and int(actual[family]["time_to_live"]) != ttl
+                ]
+                alter.extend(ttl_alter_commands(table_name, wrong, ttl))
+        if alter:
+            print("TTL của bảng HBase cũ khác cấu hình; chạy một lần trong container hbase:\n"
+                  "  docker exec -i hbase hbase shell -n <<'EOF'\n  " + "\n  ".join(alter) + "\n  EOF", flush=True)
+        return alter
 
     def close(self) -> None:
         """Đóng kết nối HBase Thrift."""

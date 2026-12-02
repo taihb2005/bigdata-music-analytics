@@ -2,8 +2,8 @@
 
 Bỏ qua nếu không kết nối được. Dùng database 15 và XÓA SẠCH nó trước mỗi test.
 
-  docker compose up -d redis
-  INTEGRATION_REDIS_URL=redis://localhost:6379/15 python -m unittest tests.test_integration_redis
+  docker compose up -d redis-speed
+  INTEGRATION_REDIS_URL=redis://localhost:6380/15 python -m unittest tests.test_integration_redis
 (mật khẩu lấy từ REDIS_PASSWORD trong .env)
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from tests.fakes import FakeConnection, FakeProducer
 from tests.test_fixes import NOW, make_event
 from tests.test_review_fixes import track_result
 
-URL = os.getenv("INTEGRATION_REDIS_URL", "redis://localhost:6379/15")
+URL = os.getenv("INTEGRATION_REDIS_URL", "redis://localhost:6380/15")
 
 
 def connect():
