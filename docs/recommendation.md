@@ -15,7 +15,7 @@ the evaluation used to pick `rerank_weight`.
 Install the batch dependencies:
 
 ```powershell
-pip install -r batch/requirements.txt
+pip install -r requirements/batch.txt
 ```
 
 Train from a local Silver Delta/Parquet table:

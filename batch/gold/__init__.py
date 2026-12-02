@@ -1,1 +1,1 @@
-"""Batch Gold jobs."""
+"""Gold analytics over a committed Silver fact_listen snapshot."""

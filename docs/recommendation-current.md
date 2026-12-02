@@ -74,19 +74,20 @@ python -m batch.gold.recommendation --input data/delta/silver/fact_listen `
 
 ## 2. Triển khai
 
-**Image batch** (`batch/Dockerfile`) cần:
+**Image batch** (`docker/batch.Dockerfile`) cần:
 
 - `libgomp1`: thiếu thì `implicit` không import được trên `python:3.12-slim`.
 - `ENV PYTHONPATH=/app`: Celery chỉ thêm thư mục làm việc vào `sys.path` lúc nạp app rồi gỡ ra; task import
   `stream.processing.model_scores` lúc chạy nên thiếu biến này sẽ báo `No module named 'stream'`.
-- `scipy` trong `batch/requirements.txt` (`interactions.py` import trực tiếp).
+- `implicit`, `scipy` trong `requirements/batch.txt` (`interactions.py` import trực tiếp).
 
 **Batch worker phải tới được Redis speed:**
 
-- Batch và speed chạy chung một máy (compose gốc): mặc định `redis://redis-speed:6379/0` qua mạng `data-net`.
-- Khác máy: `batch/docker-compose.yml` khai báo `data-net` là mạng `external` (chỉ compose gốc tạo ra), nên
-  chạy riêng batch phải tạo trước bằng `docker network create data-net`, và đặt
-  `SPEED_REDIS_URL=redis://<ip-tailscale-máy-speed>:6380/0` (cổng `REDIS_SPEED_HOST_PORT`) cùng
+- Batch và speed chạy chung một máy: mặc định `redis://redis-speed:6379/0` qua mạng `music-net`
+  (`redis-speed` khai báo trong `docker/compose/infra.yml`, bật cùng profile `batch`).
+- Artifact ghi vào bucket gold dưới prefix `RECOMMENDATION_GOLD_PREFIX` (mặc định `recommendation`), tách khỏi
+  `MINIO_GOLD_PREFIX` (`batch_analysis`) của gold-worker.
+- Khác máy: đặt `SPEED_REDIS_URL=redis://<ip-tailscale-máy-speed>:6380/0` (cổng `REDIS_SPEED_HOST_PORT`) cùng
   `SPEED_REDIS_PASSWORD` nếu mật khẩu khác. Cổng 6380 của speed đang chỉ mở trên `127.0.0.1`, nên cần mở ra
   mạng Tailscale nếu muốn batch ở máy khác ghi vào.
 
@@ -252,16 +253,16 @@ python -m stream.tools.evaluate_recs --file data/replay/bronze_team.jsonl --mode
 
 ```powershell
 # Toàn bộ stack
-docker compose up -d --build
+docker compose --profile all up -d --build
 
 # Train ngay, không chờ 02:00
 docker compose exec celery-silver-worker celery -A batch.scheduler.celery_app call batch.recommendation.train_models
 docker compose logs -f celery-silver-worker
 
 # Gọi API
-curl "http://localhost:8001/users/<user>/recommendations?k=10"
+curl "http://localhost:8002/users/<user>/recommendations?k=10"
 curl -X POST -H "Content-Type: application/json" -d '{\"track_id\": \"t:...\"}' `
-  "http://localhost:8001/users/<user>/recommendations/click"
+  "http://localhost:8002/users/<user>/recommendations/click"
 
 # Đánh giá (db 14 riêng của redis-speed, không đụng dữ liệu API)
 python -m stream.tools.evaluate_recs --file data/replay/bronze_team.jsonl --models --max-evals 1500
