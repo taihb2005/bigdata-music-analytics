@@ -29,7 +29,7 @@ from stream.processing.pipeline import (  # noqa: F401  (re-export cho test và 
     event_delay_seconds,
     process_events,
 )
-from stream.processing.realtime_store import APPLY_DURATION_LUA, UPDATE_LUA
+from stream.processing.realtime_store import APPLY_DURATION_LUA, UPDATE_LUA, USER_TTL_DAYS
 from stream.storage.hbase_store import HBaseStore
 from stream.storage.redis_utils import redis_password
 
@@ -73,8 +73,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--recent-limit", type=int, default=50)
     parser.add_argument("--dedupe-days", type=int, default=7, help="TTL khóa khử trùng (ngày)")
     parser.add_argument("--daily-ttl-days", type=int, default=30, help="TTL thống kê theo ngày (ngày)")
-    parser.add_argument("--user-ttl-days", type=int, default=90,
-                        help="TTL thống kê toàn thời gian của user, gia hạn mỗi lần user nghe (ngày)")
+    parser.add_argument("--user-ttl-days", type=int, default=USER_TTL_DAYS,
+                        help="TTL thống kê cộng dồn ('gần đây') của user, gia hạn mỗi lần user nghe (ngày)")
     parser.add_argument("--metadata-sources", default="lastfm",
                         help="Chỉ yêu cầu metadata cho event có source thuộc danh sách này (phẩy); rỗng = mọi nguồn")
     parser.add_argument("--metadata-lock-ttl", type=int, default=86400)

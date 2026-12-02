@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from stream.api.server import AnalyticsReader, ApiError, PooledHBaseReader
@@ -57,6 +57,37 @@ class RedisTtlTests(unittest.TestCase):
         self.assertEqual(read_user_analytics(redis, "ALICE")["summary"]["play_count"], "2")
         self.assertEqual(len(store.recent_events("aLiCe", 10)), 2)
         self.assertEqual(event_row_key(make_event(user="Alice")), event_row_key(make_event(user="alice")))
+
+    def test_analytics_scope_labels_cumulative_stats_as_recent_with_earliest_listen(self) -> None:
+        redis = FakeRedis()
+        store = HBaseStore(connection=FakeConnection())
+        # Event đến lệch thứ tự: bài nghe sớm nhất (NOW - 500) được xử lý sau cùng.
+        run([make_event(uts=NOW - 50), make_event(track="B", uts=NOW - 10)], store, redis)
+        run([make_event(track="C", uts=NOW - 500)], store, redis)
+        analytics = read_user_analytics(redis, "alice")
+        scope = analytics["scope"]
+        self.assertEqual(scope["label"], "gần đây")
+        self.assertEqual(scope["retention_days"], 90)
+        self.assertEqual(analytics["summary"]["first_played_epoch"], str(NOW - 500))
+        self.assertEqual(scope["since"], datetime.fromtimestamp(NOW - 500, tz=timezone.utc).isoformat())
+        self.assertIn("Không phải số liệu toàn thời gian", scope["description"])
+
+    def test_analytics_scope_without_first_played_fields_has_unknown_start(self) -> None:
+        redis = FakeRedis()
+        redis.hset("analytics:v2:user:old:summary", mapping={"play_count": "3", "last_played_at": "2026-11-01T00:00:00+00:00"})
+        scope = read_user_analytics(redis, "old")["scope"]
+        self.assertIsNone(scope["since"])
+        self.assertEqual(scope["until"], "2026-11-01T00:00:00+00:00")
+
+    def test_existing_summary_does_not_take_a_new_listen_as_its_start(self) -> None:
+        redis = FakeRedis()
+        # Summary có từ trước bản ghi mốc: lượt nghe mới không được coi là mốc bắt đầu (số liệu cũ đã cộng dồn).
+        redis.hset("analytics:v2:user:alice:summary", mapping={"play_count": "7"})
+        run([make_event(uts=NOW - 50)], HBaseStore(connection=FakeConnection()), redis)
+        analytics = read_user_analytics(redis, "alice")
+        self.assertEqual(analytics["summary"]["play_count"], "8")
+        self.assertNotIn("first_played_epoch", analytics["summary"])
+        self.assertIsNone(analytics["scope"]["since"])
 
 
 class GlobalTopTests(unittest.TestCase):

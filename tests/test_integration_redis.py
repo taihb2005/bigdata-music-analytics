@@ -72,6 +72,13 @@ class RealRedisTests(unittest.TestCase):
         self.assertEqual(analytics["summary"]["listening_ms"], "180000")
         self.assertEqual([item["duration_ms"] for item in analytics["recent"] if item["track"] == "Song"], [180000])
 
+        # Mốc "gần đây": lượt nghe sớm nhất theo lúc nghe, kể cả khi event đó đến sau cùng.
+        self.assertEqual(analytics["summary"]["first_played_epoch"], str(NOW - 100))
+        self.run_events([make_event(track="Early", uts=NOW - 900)])
+        scope = read_user_analytics(REDIS, "alice")["scope"]
+        self.assertEqual(read_user_analytics(REDIS, "alice")["summary"]["first_played_epoch"], str(NOW - 900))
+        self.assertEqual((scope["label"], scope["retention_days"]), ("gần đây", 90))
+
         no_ttl = [key for key in REDIS.scan_iter("*") if REDIS.ttl(key) == -1]
         self.assertEqual(no_ttl, [])
 

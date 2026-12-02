@@ -20,6 +20,7 @@ from typing import Any, Callable
 from common.bronze_event import adapt_event, embedded_duration_ms, is_bronze_event
 from stream.common.metadata_common import build_metadata_requests, metadata_cache_key
 from stream.processing.realtime_store import (
+    USER_TTL_DAYS,
     analytics_values,
     drain_pending_durations,
     duration_pending_key,
@@ -37,7 +38,7 @@ class PipelineConfig:
     recent_limit: int = 50
     dedupe_days: int = 7
     daily_ttl_days: int = 30
-    user_ttl_days: int = 90  # thống kê toàn thời gian của user hết hạn nếu user im lặng chừng này ngày
+    user_ttl_days: int = USER_TTL_DAYS  # thống kê cộng dồn của user hết hạn nếu user im lặng chừng này ngày
     metadata_lock_ttl: int = 86400
     metadata_request_topic: str = "metadata.request"
     per_user_stats: bool = False
