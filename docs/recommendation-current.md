@@ -87,9 +87,13 @@ python -m batch.gold.recommendation --input data/delta/silver/fact_listen `
   (`redis-speed` khai báo trong `docker/compose/infra.yml`, bật cùng profile `batch`).
 - Artifact ghi vào bucket gold dưới prefix `RECOMMENDATION_GOLD_PREFIX` (mặc định `recommendation`), tách khỏi
   `MINIO_GOLD_PREFIX` (`batch_analysis`) của gold-worker.
-- Khác máy: đặt `SPEED_REDIS_URL=redis://<ip-tailscale-máy-speed>:6380/0` (cổng `REDIS_SPEED_HOST_PORT`) cùng
-  `SPEED_REDIS_PASSWORD` nếu mật khẩu khác. Cổng 6380 của speed đang chỉ mở trên `127.0.0.1`, nên cần mở ra
-  mạng Tailscale nếu muốn batch ở máy khác ghi vào.
+- Khác máy (qua Tailscale):
+  - Máy speed: đặt `REDIS_SPEED_BIND_IP=<ip-tailscale-máy-speed>` trong `.env` (`tailscale ip -4`), rồi tạo lại
+    `redis-speed`: `docker compose --profile stream up -d redis-speed`. Mặc định cổng chỉ mở ở `127.0.0.1`.
+    Không dùng `0.0.0.0`: cổng sẽ lộ ra cả wifi chung (Redis chỉ có mật khẩu bảo vệ).
+  - Máy batch: `SPEED_REDIS_URL=redis://<ip-tailscale-máy-speed>:6380/0` (cổng `REDIS_SPEED_HOST_PORT`) và
+    `SPEED_REDIS_PASSWORD` = `REDIS_PASSWORD` của máy speed nếu hai máy khác mật khẩu.
+  - Kiểm tra từ máy batch: `redis-cli -h <ip-tailscale-máy-speed> -p 6380 -a <mật-khẩu> ping` → `PONG`.
 
 ## 3. Dữ liệu trên Redis speed
 
@@ -272,6 +276,5 @@ Test: `python -m pytest tests -q` (gợi ý: `tests/test_recommend.py`, train: `
 
 ## 10. Còn lại
 
-- Mở cổng Redis speed ra Tailscale (hoặc đặt batch worker cạnh speed) nếu batch chạy ở máy khác.
 - Phạt hiện tính theo từng bài; chưa phạt "bỏ qua" (gợi ý mà user không nghe) và chưa phạt cả nghệ sĩ.
 - Danh sách `served` chỉ ghi khi gọi qua API; client gọi thẳng `recommend()` trong Python không ghi.

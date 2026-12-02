@@ -101,7 +101,9 @@ services:
     # Realtime view + đồ thị nghe cùng nhau. Đổi bằng REDIS_SPEED_MAXMEMORY / REDIS_SPEED_MEM_LIMIT.
     mem_limit: ${REDIS_SPEED_MEM_LIMIT:-1200m}
     ports:
-      - "127.0.0.1:${REDIS_SPEED_HOST_PORT:-6380}:6379"
+      # Mặc định chỉ máy này truy cập. Batch ở máy khác (ghi điểm ALS/BPR) thì đặt REDIS_SPEED_BIND_IP = IP
+      # Tailscale của máy speed (100.x.y.z), KHÔNG dùng 0.0.0.0 (lộ ra wifi chung). Xem docs/speed-layer.md.
+      - "${REDIS_SPEED_BIND_IP:-127.0.0.1}:${REDIS_SPEED_HOST_PORT:-6380}:6379"
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Đặt REDIS_PASSWORD trong file .env}
     command:
