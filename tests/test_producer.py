@@ -232,8 +232,10 @@ class SchedulerAndUsersFileTests(unittest.TestCase):
         self.assertEqual(silver_entry["options"]["queue"], SILVER_QUEUE)
         self.assertNotEqual(INGESTION_QUEUE, SILVER_QUEUE)
         self.assertEqual(app.conf.task_routes["batch.silver.run_hourly_cleaning"]["queue"], SILVER_QUEUE)
+        self.assertEqual(app.conf.task_routes["batch.silver.vacuum_tables"]["queue"], SILVER_QUEUE)
         self.assertEqual(app.conf.task_routes["batch.bronze.producer.*"]["queue"], INGESTION_QUEUE)
         self.assertEqual(app.amqp.router.route({}, "batch.silver.run_hourly_cleaning")["queue"].name, SILVER_QUEUE)
+        self.assertEqual(app.amqp.router.route({}, "batch.silver.vacuum_tables")["queue"].name, SILVER_QUEUE)
         self.assertEqual(app.amqp.router.route({}, "batch.bronze.producer.enqueue_hourly_users")["queue"].name, INGESTION_QUEUE)
         self.assertEqual(app.amqp.router.route({}, "batch.bronze.producer.ingest_batch_window")["queue"].name, INGESTION_QUEUE)
         self.assertEqual(run_hourly_cleaning.autoretry_for, (Exception,))
@@ -309,13 +311,53 @@ class SchedulerAndUsersFileTests(unittest.TestCase):
 
         fake_report = Mock()
         fake_report.to_dict.return_value = {"run_id": "silver_test", "status": "succeeded", "input_files": []}
-        with patch("batch.silver.job.BronzeToSilverJob.run", return_value=fake_report):
+        fake_vacuum_async = Mock(id="vac-task-123")
+        with patch("batch.silver.job.BronzeToSilverJob.run", return_value=fake_report), \
+             patch("batch.scheduler.tasks.vacuum_silver_tables.delay", return_value=fake_vacuum_async) as vacuum_delay:
             result = run_hourly_cleaning.run(trigger_time=DEMO_TRIGGER)
 
+        vacuum_delay.assert_called_once_with()
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(result["target_trigger_time"], DEMO_TRIGGER)
         self.assertEqual(result["target_window_start"], DEMO_TRIGGER - 3600)
         self.assertEqual(result["target_window_end"], DEMO_TRIGGER)
+        self.assertEqual(result["vacuum_task_id"], "vac-task-123")
+
+    def test_run_hourly_cleaning_does_not_schedule_vacuum_on_failure(self):
+        from batch.scheduler.tasks import run_hourly_cleaning
+
+        with patch("batch.silver.job.BronzeToSilverJob.run", side_effect=RuntimeError("silver failed")), \
+             patch("batch.scheduler.tasks.vacuum_silver_tables.delay") as vacuum_delay:
+            with self.assertRaises(RuntimeError):
+                run_hourly_cleaning.run(trigger_time=DEMO_TRIGGER)
+
+        vacuum_delay.assert_not_called()
+
+    def test_vacuum_silver_tables_task_runs_with_default_24h_retention(self):
+        from batch.scheduler.tasks import vacuum_silver_tables
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / ".silver_job.lock"
+            fake_cfg = Mock(vacuum_retention_hours=24, lock_file_path=lock_path)
+            fake_manager = Mock()
+            fake_manager.vacuum_silver_tables.return_value = {
+                "retention_hours": 24,
+                "dry_run": False,
+                "tables": {"fact_listen": []},
+                "total_deleted_files": 0,
+            }
+            with patch("batch.common.config.BatchSilverConfig.from_env_and_args", return_value=fake_cfg), \
+                 patch("batch.silver.delta_writer.DeltaLakeManager", return_value=fake_manager):
+                res = vacuum_silver_tables.run()
+
+        fake_manager.vacuum_silver_tables.assert_called_once_with(
+            retention_hours=24,
+            dry_run=False,
+            include_quality=True,
+            include_demo=True,
+        )
+        self.assertEqual(res["retention_hours"], 24)
+        self.assertEqual(res["total_deleted_files"], 0)
 
 
 class BatchWindowTests(unittest.TestCase):

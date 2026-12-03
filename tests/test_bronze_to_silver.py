@@ -817,5 +817,73 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
         self.assertTrue(args_push.force)
 
 
+class TestSilverVacuum(unittest.TestCase):
+    def test_vacuum_removes_unreferenced_files_older_than_24h_and_keeps_recent_and_active(self) -> None:
+        import os
+        import time
+
+        from batch.silver.delta_writer import DeltaLakeManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = MockStorageClient()
+            ev = make_sample_event(uts=1700000100, track_name="Vacuum Song", source="lastfm")
+            demo_ev = make_sample_event(uts=1700000200, track_name="Demo Vacuum Song", source="demo")
+            storage.upload_bytes("bronze", "events/events_p0_1_1_1700001000.jsonl.gz", compress_jsonl([ev, demo_ev]))
+
+            root = Path(tmp)
+            cfg = BatchSilverConfig(
+                pipeline_version="1.0.0",
+                silver_base_path=str(root / "delta" / "silver"),
+                quality_base_path=str(root / "delta" / "quality"),
+                demo_silver_base_path=str(root / "delta" / "silver_demo"),
+                lock_file_path=root / "delta" / ".silver_job.lock",
+            )
+            report = BronzeToSilverJob(config=cfg, storage=storage).run()
+            self.assertEqual(report.status, "succeeded")
+
+            fact_dir = Path(cfg.silver_base_path) / "fact_listen"
+            demo_fact_dir = Path(cfg.demo_silver_base_path) / "fact_listen"
+            now = time.time()
+
+            old_orphan = fact_dir / "old_unreferenced.parquet"
+            old_orphan.write_bytes(b"old-orphan")
+            os.utime(old_orphan, (now - 25 * 3600, now - 25 * 3600))
+
+            recent_orphan = fact_dir / "recent_unreferenced.parquet"
+            recent_orphan.write_bytes(b"recent-orphan")
+            os.utime(recent_orphan, (now - 2 * 3600, now - 2 * 3600))
+
+            demo_old_orphan = demo_fact_dir / "demo_old_unreferenced.parquet"
+            demo_old_orphan.write_bytes(b"demo-old-orphan")
+            os.utime(demo_old_orphan, (now - 26 * 3600, now - 26 * 3600))
+
+            manager = DeltaLakeManager(cfg)
+            dry_report = manager.vacuum_silver_tables(retention_hours=24, dry_run=True)
+            self.assertEqual(dry_report["retention_hours"], 24)
+            self.assertTrue(dry_report["dry_run"])
+            self.assertIn("old_unreferenced.parquet", dry_report["tables"]["fact_listen"])
+            self.assertIn("demo_old_unreferenced.parquet", dry_report["tables"]["demo/fact_listen"])
+            self.assertTrue(old_orphan.exists())
+            self.assertTrue(demo_old_orphan.exists())
+
+            real_report = manager.vacuum_silver_tables(retention_hours=24, dry_run=False)
+            self.assertFalse(real_report["dry_run"])
+            self.assertGreaterEqual(real_report["total_deleted_files"], 2)
+            self.assertFalse(old_orphan.exists())
+            self.assertFalse(demo_old_orphan.exists())
+            self.assertTrue(recent_orphan.exists())
+            self.assertEqual(len(manager.read_rows("fact_listen")), 1)
+            self.assertEqual(len(manager.read_rows("fact_listen", is_demo=True)), 1)
+
+    def test_cli_parser_supports_vacuum_command(self) -> None:
+        parser = build_parser()
+        args_vacuum = parser.parse_args(["vacuum", "--retention-hours", "24", "--dry-run"])
+        self.assertEqual(args_vacuum.command, "vacuum")
+        self.assertEqual(args_vacuum.retention_hours, 24)
+        self.assertTrue(args_vacuum.dry_run)
+        cfg = BatchSilverConfig.from_env_and_args(args_vacuum)
+        self.assertEqual(cfg.vacuum_retention_hours, 24)
+
+
 if __name__ == "__main__":
     unittest.main()

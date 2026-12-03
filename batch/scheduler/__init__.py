@@ -7,6 +7,7 @@ from batch.scheduler.tasks import (
     ingest_batch_window,
     ingest_user_window,
     run_hourly_cleaning,
+    vacuum_silver_tables,
 )
 
 __all__ = [
@@ -17,4 +18,5 @@ __all__ = [
     "ingest_batch_window",
     "ingest_user_window",
     "run_hourly_cleaning",
+    "vacuum_silver_tables",
 ]

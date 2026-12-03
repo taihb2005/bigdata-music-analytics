@@ -323,3 +323,86 @@ class DeltaLakeManager:
             .when_not_matched_insert_all()
             .execute()
         )
+
+    def vacuum_table(
+        self,
+        table_name: str,
+        *,
+        retention_hours: int = 24,
+        dry_run: bool = False,
+        is_demo: bool = False,
+    ) -> list[str]:
+        """Chạy VACUUM trên một bảng Delta để xóa các file không còn được tham chiếu quá retention_hours."""
+        if int(retention_hours) < 0:
+            raise ValueError("retention_hours must be >= 0")
+
+        uri = self.table_uri(table_name, is_demo=is_demo)
+        opts = _build_storage_options(self.config, uri)
+        if not DeltaTable.is_deltatable(uri, storage_options=opts):
+            return []
+
+        dt = DeltaTable(uri, storage_options=opts)
+        deleted = dt.vacuum(
+            retention_hours=int(retention_hours),
+            dry_run=bool(dry_run),
+            enforce_retention_duration=False,
+            full=True,
+        )
+        return sorted(str(item) for item in deleted)
+
+    def vacuum_silver_tables(
+        self,
+        *,
+        retention_hours: int | None = None,
+        dry_run: bool = False,
+        include_quality: bool = True,
+        include_demo: bool = True,
+    ) -> dict[str, Any]:
+        """Chạy VACUUM cho toàn bộ bảng Delta tầng Silver (và tùy chọn Quality, Demo)."""
+        eff_retention = self.config.vacuum_retention_hours if retention_hours is None else int(retention_hours)
+        if eff_retention < 0:
+            raise ValueError("retention_hours must be >= 0")
+
+        tables_report: dict[str, list[str]] = {}
+        total_deleted = 0
+
+        for tname in SILVER_TABLE_SPECS:
+            deleted = self.vacuum_table(
+                tname,
+                retention_hours=eff_retention,
+                dry_run=dry_run,
+                is_demo=False,
+            )
+            tables_report[tname] = deleted
+            total_deleted += len(deleted)
+
+            if include_demo:
+                demo_uri = self.table_uri(tname, is_demo=True)
+                demo_opts = _build_storage_options(self.config, demo_uri)
+                if DeltaTable.is_deltatable(demo_uri, storage_options=demo_opts):
+                    demo_deleted = self.vacuum_table(
+                        tname,
+                        retention_hours=eff_retention,
+                        dry_run=dry_run,
+                        is_demo=True,
+                    )
+                    tables_report[f"demo/{tname}"] = demo_deleted
+                    total_deleted += len(demo_deleted)
+
+        if include_quality:
+            for tname in QUALITY_TABLE_SPECS:
+                deleted = self.vacuum_table(
+                    tname,
+                    retention_hours=eff_retention,
+                    dry_run=dry_run,
+                    is_demo=False,
+                )
+                tables_report[tname] = deleted
+                total_deleted += len(deleted)
+
+        return {
+            "retention_hours": eff_retention,
+            "dry_run": bool(dry_run),
+            "tables": tables_report,
+            "total_deleted_files": total_deleted,
+        }

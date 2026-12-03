@@ -162,6 +162,42 @@ def enqueue_hourly_users(self, trigger_time, demo=False, users_file=None, status
     }
 
 
+@app.task(name="batch.silver.vacuum_tables", bind=True,
+          autoretry_for=(Exception,), dont_autoretry_for=(ValueError, TypeError),
+          retry_backoff=True, retry_backoff_max=120, retry_jitter=True,
+          retry_kwargs={"max_retries": 3}, acks_late=True, reject_on_worker_lost=True)
+def vacuum_silver_tables(
+    self,
+    retention_hours=None,
+    dry_run=False,
+    include_quality=True,
+    include_demo=True,
+):
+    """Chạy VACUUM các bảng Delta tầng Silver để loại bỏ file không được tham chiếu quá ngưỡng retention."""
+    from filelock import FileLock
+
+    from batch.common.config import BatchSilverConfig
+    from batch.silver.delta_writer import DeltaLakeManager
+
+    config = BatchSilverConfig.from_env_and_args()
+    eff_retention = config.vacuum_retention_hours if retention_hours is None else int(retention_hours)
+    config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(config.lock_file_path), timeout=60):
+        report = DeltaLakeManager(config).vacuum_silver_tables(
+            retention_hours=eff_retention,
+            dry_run=bool(dry_run),
+            include_quality=bool(include_quality),
+            include_demo=bool(include_demo),
+        )
+    logger.info(
+        "Completed Silver VACUUM (retention_hours=%s, dry_run=%s, total_deleted_files=%s)",
+        report["retention_hours"],
+        report["dry_run"],
+        report["total_deleted_files"],
+    )
+    return report
+
+
 @app.task(name="batch.silver.run_hourly_cleaning", bind=True,
           autoretry_for=(Exception,), dont_autoretry_for=(ValueError, TypeError),
           retry_backoff=True, retry_backoff_max=120, retry_jitter=True,
@@ -183,4 +219,10 @@ def run_hourly_cleaning(self, trigger_time=None):
     result["target_trigger_time"] = target_trigger
     result["target_window_start"] = window_start
     result["target_window_end"] = window_end
+    try:
+        vacuum_async = vacuum_silver_tables.delay()
+        result["vacuum_task_id"] = vacuum_async.id
+    except Exception as exc:
+        logger.warning("Failed to enqueue Silver vacuum task after cleaning: %s", exc)
+        result["vacuum_task_id"] = None
     return result

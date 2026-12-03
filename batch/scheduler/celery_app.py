@@ -47,6 +47,7 @@ app.conf.update(
     task_routes={
         "batch.bronze.producer.*": {"queue": INGESTION_QUEUE},
         "batch.silver.run_hourly_cleaning": {"queue": SILVER_QUEUE},
+        "batch.silver.vacuum_tables": {"queue": SILVER_QUEUE},
     },
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,

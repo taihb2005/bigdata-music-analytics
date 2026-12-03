@@ -477,6 +477,7 @@ class BatchSilverConfig:
     push_include_quality: bool = True
     push_force: bool = False
     reprocess_all: bool = False
+    vacuum_retention_hours: int = 24
 
     def __init__(
         self,
@@ -496,6 +497,7 @@ class BatchSilverConfig:
         push_include_quality: bool = True,
         push_force: bool = False,
         reprocess_all: bool = False,
+        vacuum_retention_hours: int = 24,
         *,
         minio_endpoint: str | None = None,
         minio_access_key: str | None = None,
@@ -520,6 +522,7 @@ class BatchSilverConfig:
         self.push_include_quality = push_include_quality
         self.push_force = push_force
         self.reprocess_all = reprocess_all
+        self.vacuum_retention_hours = max(0, int(vacuum_retention_hours))
 
         if minio_endpoint is not None:
             ep, sec = sanitize_minio_endpoint(minio_endpoint, minio_secure)
@@ -605,6 +608,7 @@ class BatchSilverConfig:
             push_include_quality=_env_bool("SILVER_PUSH_INCLUDE_QUALITY", True),
             push_force=_env_bool("SILVER_PUSH_FORCE", False),
             reprocess_all=_env_bool("SILVER_REPROCESS_ALL", False),
+            vacuum_retention_hours=int(os.getenv("SILVER_VACUUM_RETENTION_HOURS", "24")),
         )
         cfg.storage.apply_args(args, bucket_arg="bronze_bucket", prefix_arg="bronze_prefix")
         _apply_cli_overrides(
@@ -620,6 +624,7 @@ class BatchSilverConfig:
                 "minio_quality_bucket": ("minio_quality_bucket", None),
                 "minio_demo_silver_bucket": ("minio_demo_silver_bucket", None),
                 "minio_silver_prefix": ("minio_silver_prefix", lambda val: str(val).strip("/")),
+                "retention_hours": ("vacuum_retention_hours", lambda val: max(0, int(val))),
             },
         )
         if args is not None:
