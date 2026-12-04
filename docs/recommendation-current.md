@@ -64,13 +64,19 @@ python -m batch.gold.recommendation --input data/delta/silver/fact_listen `
 | `RECOMMENDATION_FACTORS` | `64` | Số chiều latent |
 | `RECOMMENDATION_ALS_ITERATIONS` | `20` | Số vòng ALS |
 | `RECOMMENDATION_BPR_ITERATIONS` | `100` | Số vòng BPR |
+| `RECOMMENDATION_REGULARIZATION` | `0.01` | Hệ số regularization |
+| `RECOMMENDATION_BPR_LEARNING_RATE` | `0.01` | Learning rate của BPR (trước 04/12 là 0.05, xem mục 8.1) |
 | `RECOMMENDATION_THREADS` | `4` | Số luồng CPU |
 | `RECOMMENDATION_WEIGHT_MODE` | `log1p` | `log1p` hoặc `count` |
 | `SPEED_REDIS_URL` | `redis://redis-speed:6379/0` | Redis của speed (xem mục 2) |
 | `SPEED_REDIS_PASSWORD` | (trống → `REDIS_PASSWORD`) | Mật khẩu Redis speed nếu khác Redis batch |
 
-`RECOMMENDATION_ITERATIONS` cũ vẫn được đọc nếu không đặt biến riêng cho từng model. (Trước đây compose luôn
-đặt biến này bằng 20 nên BPR chỉ chạy 20 vòng thay vì 100.)
+Mọi tham số train đều đặt được riêng cho từng model bằng `RECOMMENDATION_<ALS|BPR>_<THAM_SỐ>` (ví dụ
+`RECOMMENDATION_BPR_FACTORS`); biến riêng thắng biến chung `RECOMMENDATION_<THAM_SỐ>`, không có thì dùng
+`DEFAULT_PARAMS` trong `batch/gold/recommendation/trainer.py` (hàm `model_params_from_env`, `evaluate_recs
+--models` cũng dùng hàm này). Vì vậy `RECOMMENDATION_ITERATIONS` cũ vẫn có tác dụng nếu không đặt biến riêng.
+(Trước đây compose luôn đặt biến này bằng 20 nên BPR chỉ chạy 20 vòng thay vì 100.) Biến mới chỉ cần thêm vào
+`.env`: `celery-silver-worker` đã nạp `env_file: .env`.
 
 ## 2. Triển khai
 
@@ -87,9 +93,13 @@ python -m batch.gold.recommendation --input data/delta/silver/fact_listen `
   (`redis-speed` khai báo trong `docker/compose/infra.yml`, bật cùng profile `batch`).
 - Artifact ghi vào bucket gold dưới prefix `RECOMMENDATION_GOLD_PREFIX` (mặc định `recommendation`), tách khỏi
   `MINIO_GOLD_PREFIX` (`batch_analysis`) của gold-worker.
-- Khác máy: đặt `SPEED_REDIS_URL=redis://<ip-tailscale-máy-speed>:6380/0` (cổng `REDIS_SPEED_HOST_PORT`) cùng
-  `SPEED_REDIS_PASSWORD` nếu mật khẩu khác. Cổng 6380 của speed đang chỉ mở trên `127.0.0.1`, nên cần mở ra
-  mạng Tailscale nếu muốn batch ở máy khác ghi vào.
+- Khác máy (qua Tailscale):
+  - Máy speed: đặt `REDIS_SPEED_BIND_IP=<ip-tailscale-máy-speed>` trong `.env` (`tailscale ip -4`), rồi tạo lại
+    `redis-speed`: `docker compose --profile stream up -d redis-speed`. Mặc định cổng chỉ mở ở `127.0.0.1`.
+    Không dùng `0.0.0.0`: cổng sẽ lộ ra cả wifi chung (Redis chỉ có mật khẩu bảo vệ).
+  - Máy batch: `SPEED_REDIS_URL=redis://<ip-tailscale-máy-speed>:6380/0` (cổng `REDIS_SPEED_HOST_PORT`) và
+    `SPEED_REDIS_PASSWORD` = `REDIS_PASSWORD` của máy speed nếu hai máy khác mật khẩu.
+  - Kiểm tra từ máy batch: `redis-cli -h <ip-tailscale-máy-speed> -p 6380 -a <mật-khẩu> ping` → `PONG`.
 
 ## 3. Dữ liệu trên Redis speed
 
@@ -237,16 +247,73 @@ Kết luận:
   (user mới nghe bài lạ, đồ thị co-listen thưa).
 - `rerank=none` (cộng điểm model trọng số 1.0 vào điểm realtime) cũng làm giảm gần một nửa Hit@10; nếu dùng
   chế độ này nên hạ `W_FACTOR`.
-- Thước đo này chỉ chấm "bài nghe ngay tiếp theo". Giá trị của model nằm ở khám phá dài hạn, cần thước đo
-  khác (ví dụ Hit@50 trên các bài user nghe trong 7 ngày sau) trước khi tăng lại `w`. BPR đạt train AUC 99,9%
-  với 64 chiều cho ~800 user, nhiều khả năng overfit: nên thử giảm `RECOMMENDATION_FACTORS` hoặc tăng
-  regularization rồi đánh giá lại.
+- Thước đo này chỉ chấm "bài nghe ngay tiếp theo". Thước đo dài hạn (`--horizon-days`, `--long-k`) ở mục 8.1.
 
-Chạy lại (khoảng 20 phút, dùng db 14 riêng của `redis-speed`, kết quả ở `data/eval/recs_models.json`):
+### 8.1. Thước đo dài hạn và dò tham số ALS/BPR (03/12/2026)
+
+**Giới hạn dữ liệu:** `bronze_team.jsonl` chỉ phủ **3,6 ngày** lượt nghe (23/11 16:00 → 27/11 07:00 UTC). Với
+mốc cắt 80% (26/11 19:00) chỉ còn 12 giờ phía sau, nên thước đo 7 ngày không chấm được lượt nào. Mục này dùng
+**mốc cắt 50% (24/11 17:00) và horizon 1 ngày**. Muốn đo đúng 7 ngày cần dữ liệu dài hơn 2 tuần.
+
+**Gợi ý đầy đủ** (`evaluate_recs --models --train-ratio 0.5 --horizon-days 1`, 1.500 lượt chấm bài kế tiếp, 593
+lượt chấm dài hạn; kết quả ở `data/eval/recs_long.json`):
+
+| Cách | Hit@10 | MRR@10 | Hit@50 1 ngày | Recall@50 1 ngày |
+|---|---|---|---|---|
+| Realtime (co-listen + cùng nghệ sĩ + trending) | 5.4% | 0.037 | 36.6% | 4.7% |
+| Chỉ co-listen | 5.4% | 0.036 | 28.0% | 4.4% |
+| Rerank ALS, w = 0.3 | 5.3% | 0.035 | 37.1% | 4.4% |
+| **Rerank BPR, w = 0.3 (mặc định)** | 5.3% | 0.035 | 35.4% | 3.9% |
+| Rerank ALS, w = 0.5 | 4.4% | 0.025 | 35.4% | 4.0% |
+| Rerank BPR, w = 0.5 | 4.1% | 0.026 | 33.4% | 3.3% |
+| Rerank ALS, w = 0.7 | 0.5% | 0.002 | 33.6% | 3.5% |
+| Realtime + model (`rerank=none`) | 3.3% | 0.019 | 30.2% | 2.9% |
+| Chỉ ALS | 0.1% | 0.000 | 28.0% | 1.9% |
+| Chỉ BPR | 0.3% | 0.001 | 22.8% | 1.3% |
+| Chỉ trending | 0.1% | 0.000 | 5.9% | 0.2% |
+
+Sai số chuẩn của Hit@50 với 593 lượt khoảng ±2 điểm %.
+
+- Ngay cả ở thước đo "gu" trong 1 ngày, **model không làm realtime tốt hơn**: rerank w = 0.3 ngang realtime,
+  tăng `w` thì kém đi. **Giữ `w = 0.3`.** Lý do khả dĩ: phần realtime đã có "cùng nghệ sĩ" và co-listen bao
+  quát gu gần đây; model chỉ thấy dữ liệu tới lúc train.
+- ALS nhỉnh hơn BPR ở mọi `w` (Hit@50 37,1% so với 35,4%, recall 4,4% so với 3,9%). Từng cặp nằm trong sai
+  số, nhưng cùng chiều với lượt dò tham số bên dưới.
+
+**Dò tham số model thuần** (`stream/tools/sweep_models.py --train-ratio 0.5 --horizon-days 1`): train trên phần
+trước mốc cắt (776 user × 84.714 bài), chấm top-50 của model trên các bài user nghe trong 1 ngày sau mà chưa nghe
+trước đó và model biết: 238 user, 879 lượt. Có thêm 3.663 lượt nghe bài hoàn toàn mới, không model nào gợi ý được.
+Kết quả: `data/eval/sweep_als.json`, `data/eval/sweep_bpr.json`.
+
+| Cấu hình | Hit@50 | Recall@50 |
+|---|---|---|
+| Phổ biến (baseline) | 10,1% | 0,034 |
+| ALS 16 chiều, reg 0,01 | 16,0% | 0,067 |
+| ALS 32 chiều, reg 0,01 | 17,6% | 0,075 |
+| **ALS 64 chiều, reg 0,01 (mặc định)** | **18,9%** | **0,080** |
+| ALS 128 chiều, reg 10 | 21,4% | 0,088 |
+| BPR 16 chiều, reg 0,1, lr 0,05 | 8,8% | 0,030 |
+| BPR 64 chiều, reg 0,1, lr 0,01 | 12,2% | 0,042 |
+| BPR 64 chiều, reg 0,01, lr 0,05, 100 vòng (mặc định cũ) | 13,0% | 0,041 |
+| **BPR 64 chiều, reg 0,01, lr 0,01, 100 vòng (mặc định từ 04/12)** | **18,1%** | **0,061** |
+| BPR 128 chiều, reg 0,01, lr 0,01, 100 vòng | 20,2% | 0,078 |
+
+Sai số chuẩn của Hit@50 với 238 user khoảng ±2,5 điểm %. Một lượt dò thử với mốc cắt 80% (12 giờ phía sau,
+552 user) cho cùng thứ tự.
+
+- **Không có dấu hiệu overfit.** Train AUC 99,9% chỉ phản ánh ma trận rất thưa. Giảm số chiều hoặc tăng
+  regularization đều làm kết quả trên dữ liệu giữ lại **kém đi** hoặc không đổi.
+- **ALS: giữ mặc định.** 128 chiều/reg 10 nhỉnh hơn, nhưng nằm trong sai số.
+- **BPR: learning rate 0,05 quá cao → đã hạ mặc định xuống 0,01 (04/12).** Recall 0,041 → 0,061 (mốc cắt
+  50%); ở mốc cắt 80% hai mức ngang nhau. Thêm 128 chiều lên 0,078: `RECOMMENDATION_BPR_FACTORS=128` (chưa đặt
+  làm mặc định, train lâu hơn). Lợi ích sau rerank nhỏ vì w = 0.3.
+- ALS tốt hơn BPR ở cả model thuần lẫn sau rerank, nhưng chênh lệch sau rerank nằm trong sai số; nhóm **giữ
+  `rerank=bpr`** làm mặc định của API (quyết định 04/12).
 
 ```powershell
+python -m stream.tools.sweep_models --file data/replay/bronze_team.jsonl --train-ratio 0.5 --horizon-days 1
 python -m stream.tools.evaluate_recs --file data/replay/bronze_team.jsonl --models --max-evals 1500 `
-  --out data/eval/recs_models.json
+  --train-ratio 0.5 --horizon-days 1 --out data/eval/recs_long.json      # ~45 phút
 ```
 
 ## 9. Chạy và kiểm tra
@@ -272,6 +339,5 @@ Test: `python -m pytest tests -q` (gợi ý: `tests/test_recommend.py`, train: `
 
 ## 10. Còn lại
 
-- Mở cổng Redis speed ra Tailscale (hoặc đặt batch worker cạnh speed) nếu batch chạy ở máy khác.
 - Phạt hiện tính theo từng bài; chưa phạt "bỏ qua" (gợi ý mà user không nghe) và chưa phạt cả nghệ sĩ.
 - Danh sách `served` chỉ ghi khi gọi qua API; client gọi thẳng `recommend()` trong Python không ghi.

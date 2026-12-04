@@ -299,6 +299,36 @@ class EvaluateTests(unittest.TestCase):
         self.assertGreater(results["co_listen"]["hit@10"], results["popularity"]["hit@10"])
         self.assertGreaterEqual(results["blend"]["hit@10"], results["popularity"]["hit@10"])
 
+    def test_long_term_metric_scores_tracks_heard_within_horizon(self) -> None:
+        from stream.tools.evaluate_recs import FutureListens, evaluate
+
+        rows = []
+        # Mỗi user nghe X_i, rồi Y_i ngay sau, rồi Z_i sau 2 ngày. Gợi ý (sau X) gồm Y và Z nhờ đồ thị nghe-cùng-nhau,
+        # nên thước đo dài hạn phải thấy được Z dù hit@k (chỉ bài ngay tiếp theo) không chấm nó.
+        for user in range(40):
+            group = user % 4
+            base = T0 + user * 4000
+            for offset, track in ((0, f"X{group}"), (100, f"Y{group}"), (2 * 86400, f"Z{group}")):
+                rows.append(analytics_values(adapt_event(bronze_event(
+                    user=f"u{user}", track=track, artist=f"Ar{track}", uts=base + offset))))
+        rows.sort(key=lambda v: (int(v["played_epoch"]), v["event_id"]))
+
+        future = FutureListens(rows)
+        first = next(i for i, v in enumerate(rows) if v["username"] == "u0")
+        self.assertIsNone(future.tracks_after(first, "u0", 7 * 86400))               # dữ liệu không phủ đủ 7 ngày
+        self.assertEqual(len(future.tracks_after(first, "u0", 3 * 86400)), 2)        # Y (ngay sau) và Z (2 ngày sau)
+        self.assertEqual(len(future.tracks_after(first, "u0", 3600)), 1)             # chỉ Y
+        self.assertIsNone(future.tracks_after(len(rows) - 1, rows[-1]["username"], 3600))  # hết dữ liệu phía sau
+
+        report = evaluate(FakeRedis(), rows, train_ratio=0.5, k=3, max_evals=100, progress_every=0,
+                          horizon_days=1, long_k=5)
+        long = report["long_term"]
+        self.assertGreater(long["evaluated"], 0)
+        self.assertIn("hit@5_1d", report["results"]["co_listen"])
+        self.assertGreaterEqual(report["results"]["co_listen"]["hit@5_1d"], report["results"]["co_listen"]["hit@10"])
+        self.assertIsNone(evaluate(FakeRedis(), rows, train_ratio=0.5, k=3, max_evals=5, progress_every=0,
+                                   horizon_days=0)["long_term"])
+
     def test_eval_with_models_trains_only_on_the_past(self) -> None:
         from stream.processing.model_scores import model_scores_key
         from stream.tools.evaluate_recs import evaluate, model_methods

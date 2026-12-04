@@ -2,11 +2,35 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .interactions import InteractionMatrix
+
+# Mặc định cho từng model; đổi qua env (xem model_params_from_env).
+DEFAULT_PARAMS: dict[str, dict[str, float]] = {
+    "als": {"factors": 64, "iterations": 20, "regularization": 0.01},
+    "bpr": {"factors": 64, "iterations": 100, "regularization": 0.01, "learning_rate": 0.01},
+}
+
+
+def model_params_from_env(model_name: str, env: Mapping[str, str] | None = None) -> dict[str, float]:
+    """Tham số train của một model: RECOMMENDATION_<MODEL>_<THAM_SỐ>, rồi RECOMMENDATION_<THAM_SỐ>, rồi mặc định.
+
+    Ví dụ RECOMMENDATION_BPR_FACTORS, RECOMMENDATION_FACTORS. learning_rate chỉ áp dụng cho BPR.
+    """
+    env = os.environ if env is None else env
+    name = model_name.strip().lower()
+    if name not in DEFAULT_PARAMS:
+        raise ValueError("model_name phải là 'als' hoặc 'bpr'")
+    params: dict[str, float] = {}
+    for key, default in DEFAULT_PARAMS[name].items():
+        raw = env.get(f"RECOMMENDATION_{name.upper()}_{key.upper()}") or env.get(f"RECOMMENDATION_{key.upper()}")
+        cast = int if key in ("factors", "iterations") else float
+        params[key] = cast(raw) if raw not in (None, "") else default
+    return params
 
 
 def train_model(
@@ -16,7 +40,7 @@ def train_model(
     factors: int = 64,
     iterations: int = 20,
     regularization: float = 0.01,
-    learning_rate: float = 0.05,
+    learning_rate: float = 0.01,
     top_n: int = 50,
     num_threads: int = 4,
 ) -> tuple[Any, list[dict[str, Any]]]:

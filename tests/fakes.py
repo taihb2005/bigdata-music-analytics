@@ -77,12 +77,16 @@ class FakeRedis:
     def hincrby(self, key, field, amount=1):
         bucket = self.hashes.setdefault(key, {})
         bucket[field] = str(int(bucket.get(field, "0")) + int(amount))
+        return int(bucket[field])
 
     def hset(self, key, mapping=None, **kwargs):
         self.hashes.setdefault(key, {}).update({k: str(v) for k, v in (mapping or kwargs).items()})
 
     def hgetall(self, key):
         return dict(self.hashes.get(key, {}))
+
+    def hget(self, key, field):
+        return self.hashes.get(key, {}).get(field)
 
     # ---- zset / list ----
     def zincrby(self, key, amount, member):
@@ -202,11 +206,14 @@ def emulate_update_lua(r: FakeRedis, keys, args) -> int:
         return 0
     ttl = int(args[0])
     r.set(keys[0], "1", ex=ttl if ttl > 0 else None)
-    r.hincrby(keys[1], "play_count", 1)
+    plays = r.hincrby(keys[1], "play_count", 1)
     r.hincrby(keys[1], "loved_count", args[1])
     r.hincrby(keys[1], "listening_ms", args[2])
     r.hset(keys[1], mapping={"last_event_id": args[3], "last_played_at": args[4], "last_track": args[5],
                              "last_artist": args[6], "last_album": args[7], "updated_at": args[8]})
+    first = r.hget(keys[1], "first_played_epoch")
+    if (first is not None and int(args[15]) < int(first)) or (first is None and int(plays) == 1):
+        r.hset(keys[1], mapping={"first_played_epoch": args[15], "first_played_at": args[4]})
     r.zincrby(keys[2], 1, args[11])
     r.zincrby(keys[3], 1, args[6])
     if args[7] != "":

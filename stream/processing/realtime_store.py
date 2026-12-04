@@ -13,10 +13,15 @@ from common.ids import user_key
 # với dữ liệu cũ. Xóa khoá analytics:user:* của bản cũ nếu còn.
 PREFIX = "analytics:v2"
 
+# Thống kê cộng dồn của user (summary, top bài/nghệ sĩ/album, recent) hết hạn nếu user im lặng chừng này ngày.
+# Vì vậy đó là số liệu "gần đây" chứ không phải toàn thời gian (docs/architecture.md mục 4.2).
+USER_TTL_DAYS = 90
+
 # ARGV: 1 ttl khử trùng (giây, <=0 là không hết hạn)  2 loved  3 duration_ms  4 event_id
 #       5 played_at  6 tên bài  7 nghệ sĩ  8 album  9 updated_at  10 JSON recent  11 giới hạn recent
 #       12 thành viên ZSET của bài ("nghệ sĩ - bài")  13 thành viên ZSET của album  14 ttl khóa theo ngày (giây)
-#       15 ttl khóa toàn thời gian của user (giây, gia hạn mỗi lần user nghe; <=0 là không hết hạn)
+#       15 ttl khóa cộng dồn của user (giây, gia hạn mỗi lần user nghe; <=0 là không hết hạn)
+#       16 played_epoch (Unix giây, để giữ mốc lượt nghe sớm nhất: first_played_epoch / first_played_at)
 #
 # Mọi khóa đều có TTL, vì Redis chạy với maxmemory + noeviction: đầy bộ nhớ thì báo lỗi ghi (thấy được)
 # thay vì lặng lẽ xóa khóa khử trùng rồi đếm trùng.
@@ -32,7 +37,7 @@ if tonumber(ARGV[1]) > 0 then
 else
   redis.call('SET', KEYS[1], '1')
 end
-redis.call('HINCRBY', KEYS[2], 'play_count', 1)
+local plays = redis.call('HINCRBY', KEYS[2], 'play_count', 1)
 redis.call('HINCRBY', KEYS[2], 'loved_count', ARGV[2])
 redis.call('HINCRBY', KEYS[2], 'listening_ms', ARGV[3])
 redis.call('HSET', KEYS[2],
@@ -42,6 +47,14 @@ redis.call('HSET', KEYS[2],
   'last_artist', ARGV[7],
   'last_album', ARGV[8],
   'updated_at', ARGV[9])
+-- Mốc bắt đầu của thống kê cộng dồn: lượt nghe SỚM NHẤT (theo lúc nghe) mà khóa user còn giữ. Lấy min chứ
+-- không lấy lượt đầu tiên được xử lý, vì event có thể đến lệch thứ tự (replay, scrobble muộn).
+-- Chỉ đặt lần đầu khi summary vừa được tạo (plays == 1): summary có từ trước khi có trường này thì để trống
+-- (mốc chưa biết), không lấy lượt nghe hiện tại làm mốc vì số liệu đã cộng dồn từ trước đó.
+local first = redis.call('HGET', KEYS[2], 'first_played_epoch')
+if (first and tonumber(ARGV[16]) < tonumber(first)) or ((not first) and plays == 1) then
+  redis.call('HSET', KEYS[2], 'first_played_epoch', ARGV[16], 'first_played_at', ARGV[5])
+end
 redis.call('ZINCRBY', KEYS[3], 1, ARGV[12])
 redis.call('ZINCRBY', KEYS[4], 1, ARGV[7])
 if ARGV[8] ~= '' then redis.call('ZINCRBY', KEYS[5], 1, ARGV[13]) end
@@ -170,14 +183,14 @@ def redis_keys(username: str, event_id: str, day: str) -> list[str]:
 
 
 def update_args(values: dict[str, str], recent_json: str, dedupe_days: int,
-                recent_limit: int, daily_ttl_days: int, user_ttl_days: int = 90) -> list[str]:
-    """Danh sách ARGV (15 phần tử) cho UPDATE_LUA."""
+                recent_limit: int, daily_ttl_days: int, user_ttl_days: int = USER_TTL_DAYS) -> list[str]:
+    """Danh sách ARGV (16 phần tử) cho UPDATE_LUA."""
     return [
         str(dedupe_days * 86400), values["loved"], values["duration_ms"], values["event_id"],
         values["played_at"], values["track"], values["artist"], values["album"],
         values["played_at"], recent_json, str(recent_limit),
         values["track_member"], values["album_member"], str(daily_ttl_days * 86400),
-        str(user_ttl_days * 86400),
+        str(user_ttl_days * 86400), values["played_epoch"],
     ]
 
 

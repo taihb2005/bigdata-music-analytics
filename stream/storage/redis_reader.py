@@ -8,11 +8,34 @@ from typing import Any
 from common.ids import user_key
 from stream.processing.realtime_store import (
     BUCKET_SECONDS,
+    USER_TTL_DAYS,
     latest_bucket_start,
     read_global_top,
     user_base,
     user_trend,
 )
+
+RECENT_LABEL = "gần đây"
+
+
+def recent_scope(summary: dict[str, str], retention_days: int = USER_TTL_DAYS) -> dict[str, Any]:
+    """Phạm vi thời gian của thống kê cộng dồn, để API/dashboard hiển thị đúng nhãn "gần đây".
+
+    Khóa của user hết hạn khi user im lặng `retention_days` ngày (gia hạn mỗi lần nghe), nên số liệu chỉ
+    tính từ `since` (lượt nghe sớm nhất speed còn giữ) đến `until`; số liệu dài hạn nằm ở batch.
+    `since` = None với khóa tạo trước khi có trường first_played_* (chưa biết mốc bắt đầu).
+    """
+    since = summary.get("first_played_at") or None
+    return {
+        "label": RECENT_LABEL,
+        "since": since,
+        "until": summary.get("last_played_at") or None,
+        "retention_days": retention_days,
+        "description": (
+            f"Cộng dồn từ {since[:10] if since else 'lượt nghe sớm nhất speed còn giữ'}; "
+            f"bị xóa nếu user không nghe {retention_days} ngày. Không phải số liệu toàn thời gian."
+        ),
+    }
 
 
 def _scored(client, key: str, count: int) -> list[dict[str, Any]]:
@@ -30,6 +53,7 @@ def read_user_analytics(client, username: str, top: int = 10, recent: int = 10) 
         return None
     return {
         "username": user_key(username),
+        "scope": recent_scope(summary),
         "summary": summary,
         "top_tracks": _scored(client, f"{base}:tracks", top),
         "top_artists": _scored(client, f"{base}:artists", top),

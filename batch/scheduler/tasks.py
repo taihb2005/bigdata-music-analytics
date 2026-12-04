@@ -205,7 +205,7 @@ def train_recommendation_models(self, models=None, top_n=None):
         read_silver_table_from_minio,
         track_metadata_from_arrow,
     )
-    from batch.gold.recommendation.trainer import train_model, write_artifact
+    from batch.gold.recommendation.trainer import model_params_from_env, train_model, write_artifact
 
     model_names = tuple(models or ("als", "bpr"))
     limit = int(top_n or os.getenv("RECOMMENDATION_TOP_N", "50"))
@@ -238,20 +238,14 @@ def train_recommendation_models(self, models=None, top_n=None):
     redis_client = Redis.from_url(redis_url, password=redis_password, decode_responses=True)
     redis_client.ping()
     storage.ensure_bucket(gold_bucket)
-    default_iterations = {"als": "20", "bpr": "100"}
     summaries = []
     recommended_tracks: set[str] = set()
     with tempfile.TemporaryDirectory(prefix="recommendation-gold-") as temp_dir:
         for model_name in model_names:
-            iterations = int(
-                os.getenv(f"RECOMMENDATION_{model_name.upper()}_ITERATIONS")
-                or os.getenv("RECOMMENDATION_ITERATIONS")
-                or default_iterations.get(model_name, "20")
-            )
+            params = model_params_from_env(model_name)
             _, output_rows = train_model(
-                matrix, model_name=model_name, factors=int(os.getenv("RECOMMENDATION_FACTORS", "64")),
-                iterations=iterations, top_n=limit,
-                num_threads=int(os.getenv("RECOMMENDATION_THREADS", "4")),
+                matrix, model_name=model_name, top_n=limit,
+                num_threads=int(os.getenv("RECOMMENDATION_THREADS", "4")), **params,
             )
             model_dir = Path(temp_dir) / model_name
             write_artifact(output_rows, model_dir, model_name=model_name, interactions=matrix)
@@ -263,7 +257,7 @@ def train_recommendation_models(self, models=None, top_n=None):
                 uploaded.append(object_name)
             store_model_scores(redis_client, output_rows, model=model_name)
             recommended_tracks.update(row["track_id"] for row in output_rows)
-            summaries.append({"model": model_name, "iterations": iterations,
+            summaries.append({"model": model_name, **params,
                               "rows": len(output_rows), "objects": uploaded})
     metadata_written = store_track_metadata(redis_client, track_metadata_from_arrow(table, recommended_tracks))
     return {"users": matrix.num_users, "items": matrix.num_items, "listens": table.num_rows,

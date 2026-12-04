@@ -201,7 +201,7 @@ Worker Gold chạy Spark 3.5.6 với Delta 3.3.3, mặc định `local[2]`. [Hư
 | Dữ liệu | Nơi lưu | Thời gian giữ |
 |---|---|---|
 | Thống kê user theo ngày: lượt nghe, thời lượng, top bài/nghệ sĩ/album | Redis `analytics:v2:*` theo `listened_date` | 30 ngày |
-| Thống kê cộng dồn của user (trong code gọi là "toàn thời gian") | Redis | 90 ngày từ lần nghe cuối, nên thực chất là "gần đây". Hiển thị với nhãn gần đây, không trình bày như số liệu dài hạn. |
+| Thống kê cộng dồn của user | Redis | 90 ngày từ lần nghe cuối (`USER_TTL_DAYS`), nên thực chất là "gần đây". `GET /users/<u>/analytics` trả kèm `scope` (`label` = "gần đây", `since` = lượt nghe sớm nhất còn giữ, `until`, `retention_days`, `description`); dashboard hiển thị theo `scope`, không trình bày như số liệu dài hạn. |
 | Danh sách lượt nghe gần nhất | Redis | giới hạn theo số lượng |
 | Top-K toàn cục 5 phút → 24 giờ | Redis | theo cửa sổ |
 | `fact_listen`, event thô, event đến muộn, snapshot theo ngày | HBase `fact_listen`, `music_scrobble_events`, `music_late_events`, `music_user_metrics_realtime` | TTL 30 ngày tính từ lúc ghi (`HBASE_EVENT_TTL_DAYS`), bằng thời gian giữ khóa theo ngày trên Redis. Lịch sử dài hạn nằm ở batch. |

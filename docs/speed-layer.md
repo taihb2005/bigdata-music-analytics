@@ -109,6 +109,15 @@ python stream/tools/show_user_analytics.py <username>        # bản dòng lện
 
 Không truyền `end`, "bây giờ" là bucket mới nhất có dữ liệu (đúng khi replay dữ liệu cũ).
 
+Thống kê của `/analytics` (summary, top bài/nghệ sĩ/album) là **cộng dồn gần đây**, không phải toàn thời gian: khóa của user bị xóa khi user không nghe 90 ngày. Response có `scope` để hiển thị đúng nhãn:
+
+```json
+"scope": {"label": "gần đây", "since": "2026-11-12T08:01:00+00:00", "until": "2026-12-02T09:10:00+00:00",
+          "retention_days": 90, "description": "Cộng dồn từ 2026-11-12; bị xóa nếu user không nghe 90 ngày. Không phải số liệu toàn thời gian."}
+```
+
+`since` là lượt nghe sớm nhất speed còn giữ (tính theo lúc nghe). User có dữ liệu từ trước bản này thì `since` = `null` cho tới khi khóa hết hạn và được tạo lại; dashboard nên ghi "gần đây" mà không kèm ngày bắt đầu.
+
 Top album toàn cục cần chạy phiên bản API và Spark mới; dữ liệu album được tích lũy từ lúc phiên bản này chạy, không hồi tố các event cũ.
 
 ## Giới hạn tốc độ và dung lượng của Last.fm (đọc trước khi chạy 500 user)
