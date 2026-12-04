@@ -88,15 +88,17 @@ def _spec(method: dict) -> dict:
 def train_model_scores(client, rows: list[dict[str, str]], models=("als", "bpr"), top_n: int = 50) -> dict:
     """Train ALS/BPR trên `rows` (phần quá khứ) và nạp Top-N vào Redis như task batch hằng ngày."""
     from batch.gold.recommendation.interactions import build_interaction_matrix
-    from batch.gold.recommendation.trainer import train_model
+    from batch.gold.recommendation.trainer import model_params_from_env, train_model
     from stream.processing.model_scores import store_model_scores
 
     matrix = build_interaction_matrix(
         {"user_id": values["username"], "track_id": item_ids(values)[0]} for values in rows)
     summary = {"users": matrix.num_users, "items": matrix.num_items}
     for model in models:
-        _, output = train_model(matrix, model_name=model, iterations=20 if model == "als" else 100, top_n=top_n)
-        summary[model] = store_model_scores(client, output, model=model)
+        # Cùng tham số (env RECOMMENDATION_*) với task train_models, để đánh giá đúng model đang chạy.
+        params = model_params_from_env(model)
+        _, output = train_model(matrix, model_name=model, top_n=top_n, **params)
+        summary[model] = {"params": params, "stored": store_model_scores(client, output, model=model)}
     return summary
 
 

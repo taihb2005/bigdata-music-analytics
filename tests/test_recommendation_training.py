@@ -68,5 +68,33 @@ class TrackMetadataStoreTests(unittest.TestCase):
         self.assertFalse(r.exists(track_key("t:3")))
 
 
+class ModelParamsFromEnvTests(unittest.TestCase):
+    def test_defaults_when_env_empty(self) -> None:
+        from batch.gold.recommendation.trainer import DEFAULT_PARAMS, model_params_from_env
+
+        self.assertEqual(model_params_from_env("als", {}), DEFAULT_PARAMS["als"])
+        self.assertEqual(model_params_from_env("BPR", {}), DEFAULT_PARAMS["bpr"])
+
+    def test_model_specific_env_wins_over_shared(self) -> None:
+        from batch.gold.recommendation.trainer import model_params_from_env
+
+        env = {"RECOMMENDATION_FACTORS": "32", "RECOMMENDATION_BPR_FACTORS": "16",
+               "RECOMMENDATION_REGULARIZATION": "0.5", "RECOMMENDATION_BPR_LEARNING_RATE": "",
+               "RECOMMENDATION_ITERATIONS": "7"}
+        als = model_params_from_env("als", env)
+        bpr = model_params_from_env("bpr", env)
+        self.assertEqual((als["factors"], als["regularization"], als["iterations"]), (32, 0.5, 7))
+        self.assertNotIn("learning_rate", als)
+        self.assertEqual(bpr["factors"], 16)
+        self.assertIsInstance(bpr["factors"], int)
+        self.assertEqual(bpr["learning_rate"], 0.01)  # chuỗi rỗng = dùng mặc định
+
+    def test_unknown_model_rejected(self) -> None:
+        from batch.gold.recommendation.trainer import model_params_from_env
+
+        with self.assertRaises(ValueError):
+            model_params_from_env("knn", {})
+
+
 if __name__ == "__main__":
     unittest.main()

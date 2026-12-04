@@ -280,6 +280,41 @@ class ApiHBaseTests(unittest.TestCase):
 
         self.assertEqual(len(PooledHBaseReader(FlakyPool()).recent_events("alice", 5)), 1)
 
+    def test_pool_created_lazily_recovers_when_hbase_comes_up_after_api(self) -> None:
+        conn = FakeConnection()
+        HBaseStore(connection=conn).put_scrobble_event(make_event())
+
+        class Pool:
+            def connection(self):
+                class Ctx:
+                    def __enter__(self):
+                        return conn
+
+                    def __exit__(self, *exc):
+                        return False
+                return Ctx()
+
+        hbase_up = {"value": False}
+        created = []
+
+        def factory():
+            # happybase.ConnectionPool kết nối thử ngay khi tạo: HBase chưa lên thì ném lỗi.
+            if not hbase_up["value"]:
+                raise ConnectionRefusedError("Could not connect to ('hbase', 9090)")
+            created.append(1)
+            return Pool()
+
+        reader = AnalyticsReader(FakeRedis(), PooledHBaseReader(factory=factory))
+        self.assertFalse(reader.route("/health", {})["hbase"])
+        with self.assertRaises(ApiError) as ctx:
+            reader.route("/users/alice/events", {})
+        self.assertEqual(ctx.exception.status, 503)
+
+        hbase_up["value"] = True
+        self.assertTrue(reader.route("/health", {})["hbase"])
+        self.assertEqual(len(reader.route("/users/alice/events", {})["events"]), 1)
+        self.assertEqual(len(created), 1)  # tạo pool một lần rồi dùng lại
+
     def test_hbase_error_is_503(self) -> None:
         class Broken:
             def recent_events(self, username, limit):

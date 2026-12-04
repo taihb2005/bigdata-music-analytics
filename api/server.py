@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -68,10 +69,33 @@ class PooledHBaseReader:
 
     ThreadingHTTPServer xử lý request song song, mà một happybase.Connection không dùng chung giữa các
     luồng được. Pool cấp cho mỗi luồng một kết nối riêng và tự mở lại kết nối hỏng (HBase khởi động lại).
+
+    Truyền `factory` để tạo pool lúc cần: happybase.ConnectionPool kết nối thử NGAY trong __init__, nên tạo
+    pool lúc API khởi động mà HBase chưa lên (ví dụ Docker khởi động lại cả stack) sẽ hỏng tới khi khởi động
+    lại API. Tạo không được thì lần gọi sau thử lại.
     """
 
-    def __init__(self, pool) -> None:
-        self.pool = pool
+    def __init__(self, pool=None, factory=None) -> None:
+        if pool is None and factory is None:
+            raise ValueError("cần pool hoặc factory")
+        self._pool = pool
+        self._factory = factory
+        self._lock = threading.Lock()
+
+    @property
+    def pool(self):
+        if self._pool is None:
+            with self._lock:
+                if self._pool is None:
+                    self._pool = self._factory()
+        return self._pool
+
+    def available(self) -> bool:
+        """HBase kết nối được chưa (tạo pool nếu chưa có); dùng cho /health."""
+        try:
+            return self.pool is not None
+        except Exception:  # noqa: BLE001
+            return False
 
     def recent_events(self, username: str, limit: int = 20):
         from stream.storage.hbase_store import HBaseStore
@@ -110,7 +134,9 @@ class AnalyticsReader:
     def route(self, path: str, query: dict[str, list[str]]):
         parts = [unquote(part) for part in path.strip("/").split("/") if part]
         if parts == ["health"]:
-            return {"status": "ok", "hbase": self.store is not None}
+            available = getattr(self.store, "available", None)
+            hbase = self.store is not None and (available() if callable(available) else True)
+            return {"status": "ok", "hbase": hbase}
         if parts[:2] == ["batch", "gold"]:
             return self.gold_result(parts[2:], query)
         if len(parts) == 3 and parts[0] == "users":
@@ -276,10 +302,10 @@ def main() -> None:
     try:
         import happybase
 
-        # Pool mở kết nối khi cần, nên HBase chưa lên lúc khởi động cũng không sao (/events trả 503).
-        store = PooledHBaseReader(
-            happybase.ConnectionPool(args.hbase_pool_size, host=args.hbase_host, port=args.hbase_port, autoconnect=False)
-        )
+        # Tạo pool lúc cần (xem PooledHBaseReader): HBase chưa lên lúc khởi động thì /events trả 503 và tự
+        # dùng được khi HBase lên, không phải khởi động lại API.
+        store = PooledHBaseReader(factory=lambda: happybase.ConnectionPool(
+            args.hbase_pool_size, host=args.hbase_host, port=args.hbase_port, autoconnect=False))
     except Exception as exc:  # noqa: BLE001
         print(f"Không dùng được HBase ({exc}); /events sẽ trả 503.")
         store = None
