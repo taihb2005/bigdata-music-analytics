@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .knn_constants import (
+from batch.common.config import (
     S3A_CONNECTION_MAX,
     S3A_FAST_UPLOAD_BUFFER,
     S3A_READAHEAD_RANGE,

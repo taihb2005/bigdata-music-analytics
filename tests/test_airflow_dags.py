@@ -1,0 +1,187 @@
+"""Tests for pure-Python Airflow task functions and static validation of Airflow 3.x DAGs."""
+from __future__ import annotations
+
+import ast
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from batch import airflow_tasks
+from batch.bronze.producer.config import Settings
+from batch.bronze.producer.demo import DEMO_TRIGGER
+
+
+DAGS_DIR = Path(__file__).resolve().parents[1] / "airflow" / "dags"
+
+
+def _dag_decorator_kwargs(source: str) -> dict[str, object]:
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name) and dec.func.id == "dag":
+                    result: dict[str, object] = {}
+                    for kw in dec.keywords:
+                        if kw.arg is None:
+                            continue
+                        if isinstance(kw.value, ast.Constant):
+                            result[kw.arg] = kw.value.value
+                        elif isinstance(kw.value, ast.Call):
+                            result[kw.arg] = ast.unparse(kw.value)
+                    return result
+    raise AssertionError("No @dag decorator found")
+
+
+def _task_decorator_queues(source: str) -> dict[str, str]:
+    tree = ast.parse(source)
+    queues: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name) and dec.func.id == "task":
+                    for kw in dec.keywords:
+                        if kw.arg == "queue" and isinstance(kw.value, ast.Constant):
+                            queues[node.name] = str(kw.value.value)
+    return queues
+
+
+class AirflowTaskFunctionsTests(unittest.TestCase):
+    def test_default_batch_workers_reads_env_and_enforces_minimum(self):
+        with patch.dict(os.environ, {"BATCH_PRODUCER_WORKERS": "6"}, clear=False):
+            self.assertEqual(airflow_tasks.default_batch_workers(), 6)
+        with patch.dict(os.environ, {"BATCH_PRODUCER_WORKERS": "0", "AIRFLOW_WORKER_CONCURRENCY": "3"}, clear=False):
+            self.assertEqual(airflow_tasks.default_batch_workers(), 1)
+        with patch.dict(os.environ, {"BATCH_PRODUCER_WORKERS": "", "AIRFLOW_WORKER_CONCURRENCY": "invalid"}, clear=False):
+            self.assertEqual(airflow_tasks.default_batch_workers(), 4)
+
+    def test_plan_producer_shards_raises_when_no_users(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_file = Path(tmp) / "empty.json"
+            empty_file.write_text("[]", encoding="utf-8")
+            env_settings = Settings(output=Path(tmp) / "out", users_file=empty_file, users=())
+            with patch("batch.airflow_tasks.Settings", return_value=env_settings):
+                with self.assertRaises(ValueError):
+                    airflow_tasks.plan_producer_shards(trigger_time=DEMO_TRIGGER, users_file=str(empty_file))
+
+    def test_drain_kafka_to_bronze_calls_consumer_drain(self):
+        fake_cfg = Mock(topic="events.bronze.lastfm", s3_bucket="bronze", s3_prefix="events")
+        fake_consumer = Mock()
+        with patch("batch.common.config.BatchConsumerConfig.from_env_and_args", return_value=fake_cfg), \
+             patch("batch.bronze.consumer.kafka_consumer.BatchConsumer", return_value=fake_consumer):
+            res = airflow_tasks.drain_kafka_to_bronze(max_empty_polls=4)
+
+        fake_consumer.start.assert_called_once_with(drain=True, max_empty_polls=4)
+        self.assertEqual(res["status"], "drained")
+        self.assertEqual(res["topic"], "events.bronze.lastfm")
+        self.assertEqual(res["bucket"], "bronze")
+
+    def test_run_gold_analytics_always_closes_spark_holder(self):
+        fake_settings = Mock()
+        fake_store = Mock()
+        fake_holder = Mock()
+        with patch("batch.gold.catalog.Settings.from_env", return_value=fake_settings), \
+             patch("batch.gold.parquet.GoldStore", return_value=fake_store), \
+             patch("batch.gold.__main__.SharedSparkHolder", return_value=fake_holder), \
+             patch("batch.gold.__main__.run_once", return_value={"analytics": {"status": "published"}}) as run_mock:
+            res = airflow_tasks.run_gold_analytics()
+
+        run_mock.assert_called_once_with("analytics", fake_store, None, fake_holder, None)
+        fake_holder.close.assert_called_once_with()
+        self.assertEqual(res, {"analytics": {"status": "published"}})
+
+        fake_holder_err = Mock()
+        with patch("batch.gold.catalog.Settings.from_env", return_value=fake_settings), \
+             patch("batch.gold.parquet.GoldStore", return_value=fake_store), \
+             patch("batch.gold.__main__.SharedSparkHolder", return_value=fake_holder_err), \
+             patch("batch.gold.__main__.run_once", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                airflow_tasks.run_gold_analytics()
+        fake_holder_err.close.assert_called_once_with()
+
+    def test_run_gold_als_passes_force_and_closes_spark_holder(self):
+        fake_settings = Mock()
+        fake_als_cfg = Mock()
+        fake_holder = Mock()
+        with patch("batch.gold.catalog.Settings.for_als_recommendations", return_value=fake_settings), \
+             patch("batch.common.config.AlsConfig.from_env", return_value=fake_als_cfg), \
+             patch("batch.gold.__main__.SharedSparkHolder", return_value=fake_holder), \
+             patch("batch.gold.__main__.run_once", return_value={"recommendations": {"status": "published"}}) as run_mock:
+            res = airflow_tasks.run_gold_als(force=True)
+
+        run_mock.assert_called_once_with("als", None, fake_settings, fake_holder, fake_als_cfg, force=True)
+        fake_holder.close.assert_called_once_with()
+        self.assertEqual(res, {"recommendations": {"status": "published"}})
+
+    def test_cleanup_bronze_stale_tmp_invokes_minio_gc(self):
+        fake_cfg = Mock(
+            minio_endpoint="minio:9000",
+            minio_access_key="minio",
+            minio_secret_key="secret",
+            minio_secure=False,
+            s3_bucket="bronze",
+            s3_prefix="events",
+            gc_max_age_seconds=86400,
+        )
+        fake_storage = Mock()
+        fake_storage.cleanup_stale_tmp.return_value = ["events/old.jsonl.gz.tmp"]
+        with patch("batch.common.config.BatchConsumerConfig.from_env_and_args", return_value=fake_cfg), \
+             patch("batch.datalake.MinioStorageClient", return_value=fake_storage):
+            res = airflow_tasks.cleanup_bronze_stale_tmp()
+
+        fake_storage.cleanup_stale_tmp.assert_called_once_with(
+            bucket="bronze",
+            prefix="events",
+            max_age_seconds=86400,
+        )
+        self.assertEqual(res["deleted_count"], 1)
+
+
+class AirflowDagDefinitionsTests(unittest.TestCase):
+    def test_hourly_batch_dag_definition_and_queues(self):
+        src = (DAGS_DIR / "music_batch_hourly.py").read_text(encoding="utf-8")
+        kwargs = _dag_decorator_kwargs(src)
+        self.assertEqual(kwargs["dag_id"], "music_batch_hourly")
+        self.assertEqual(kwargs["schedule"], "0 * * * *")
+        self.assertIn("tz='UTC'", str(kwargs["start_date"]))
+        self.assertFalse(kwargs["catchup"])
+        self.assertEqual(kwargs["max_active_runs"], 1)
+
+        queues = _task_decorator_queues(src)
+        self.assertEqual(
+            queues,
+            {
+                "plan_producer_shards_task": "ingestion",
+                "ingest_user_shard_task": "ingestion",
+                "drain_kafka_to_bronze_task": "ingestion",
+                "bronze_to_silver_task": "silver",
+                "vacuum_silver_tables_task": "silver",
+                "gold_analytics_refresh_task": "gold",
+            },
+        )
+        self.assertIn("ingest_user_shard_task.expand(shard=shards)", src)
+        self.assertIn("ingested >> drained >> silver >> vacuumed >> gold", src)
+
+    def test_gold_als_daily_dag_scheduled_at_0045_utc7(self):
+        src = (DAGS_DIR / "music_gold_als_daily.py").read_text(encoding="utf-8")
+        kwargs = _dag_decorator_kwargs(src)
+        self.assertEqual(kwargs["dag_id"], "music_gold_als_daily")
+        self.assertEqual(kwargs["schedule"], "45 0 * * *")
+        self.assertIn("tz='Asia/Ho_Chi_Minh'", str(kwargs["start_date"]))
+        self.assertFalse(kwargs["catchup"])
+        self.assertEqual(kwargs["max_active_runs"], 1)
+        self.assertEqual(_task_decorator_queues(src), {"gold_als_recommendations_task": "gold"})
+
+    def test_bronze_gc_daily_dag_definition(self):
+        src = (DAGS_DIR / "music_bronze_gc_daily.py").read_text(encoding="utf-8")
+        kwargs = _dag_decorator_kwargs(src)
+        self.assertEqual(kwargs["dag_id"], "music_bronze_gc_daily")
+        self.assertEqual(kwargs["schedule"], "15 3 * * *")
+        self.assertIn("tz='UTC'", str(kwargs["start_date"]))
+        self.assertFalse(kwargs["catchup"])
+        self.assertEqual(_task_decorator_queues(src), {"cleanup_bronze_stale_tmp_task": "ingestion"})
+
+
+if __name__ == "__main__":
+    unittest.main()

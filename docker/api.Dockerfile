@@ -20,6 +20,7 @@ COPY common /app/common
 COPY api /app/api
 COPY stream /app/stream
 COPY batch/__init__.py /app/batch/__init__.py
+COPY batch/common /app/batch/common
 COPY batch/gold /app/batch/gold
 
 CMD ["python", "-m", "api.server"]

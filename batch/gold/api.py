@@ -1,4 +1,4 @@
-"""Read published batch results and Item-KNN recommendations over HTTP."""
+"""Read published batch results and Spark ALS Delta recommendations over HTTP."""
 import argparse
 import json
 import logging
@@ -8,12 +8,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from common.env import load_env
 
-from .catalog import RUN_ID, Settings
-from .knn_constants import (
-    DEFAULT_RECOMMENDATIONS_PREFIX,
-    ITEM_SIMILAR_TRACKS_TABLE,
+from batch.common.config import (
+    DEFAULT_ALS_PREFIX,
     USER_RECOMMENDATIONS_TABLE,
 )
+from .catalog import RUN_ID, Settings
+from .delta_recommendations import DeltaRecommendationStore
 from .parquet import GoldStore
 
 
@@ -36,12 +36,8 @@ def integer_param(query, name, default, low, high):
 def _derive_recommendation_store(store):
     if store is None or not hasattr(store, "settings"):
         return None
-    rec_prefix = os.getenv("MINIO_GOLD_RECOMMENDATIONS_PREFIX", DEFAULT_RECOMMENDATIONS_PREFIX)
-    derived = GoldStore.for_recommendations(store.settings.with_prefix(rec_prefix))
-    derived.client = store.client
-    if "filesystem" in store.__dict__:
-        derived.filesystem = store.filesystem
-    return derived
+    rec_prefix = os.getenv("MINIO_GOLD_ALS_PREFIX", DEFAULT_ALS_PREFIX)
+    return DeltaRecommendationStore(store.settings.with_prefix(rec_prefix))
 
 
 class GoldReader:
@@ -72,18 +68,14 @@ class GoldReader:
             if table not in manifest["tables"]:
                 raise ApiError(404, "Không có bảng này trong lần xuất gợi ý Gold đã chọn")
             user_id = query.get("user_id", [""])[0].strip()
-            track_id = query.get("track_id", [""])[0].strip()
             if user_id and table != USER_RECOMMENDATIONS_TABLE:
                 raise ApiError(400, "Bảng này không có bộ lọc user_id")
-            if track_id and table != ITEM_SIMILAR_TRACKS_TABLE:
-                raise ApiError(400, "Bảng này không có bộ lọc track_id")
             return self.rec_store.page(
                 manifest,
                 table,
                 offset,
                 limit,
                 user_id=user_id or None,
-                track_id=track_id or None,
             )
         except ApiError:
             raise
@@ -160,7 +152,7 @@ def main():
     load_env()
     try:
         store = GoldStore(Settings.from_env())
-        rec_store = GoldStore.for_recommendations(Settings.for_recommendations())
+        rec_store = GoldStore.for_recommendations(Settings.for_als_recommendations())
     except ValueError as exc:
         logging.error("Gold configuration error: %s", exc)
         store = None

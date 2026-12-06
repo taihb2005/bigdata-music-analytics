@@ -1,4 +1,4 @@
-"""One-shot refresh or scheduled service for Gold analytics and daily 00:45 UTC Item-KNN."""
+"""One-shot refresh or scheduled service for Gold analytics and daily 00:45 UTC+7 Spark ALS."""
 from __future__ import annotations
 
 import argparse
@@ -10,13 +10,20 @@ from threading import Event
 
 from common.env import load_env as load_dotenv
 
+from batch.common.config import (
+    ALS_UTC_OFFSET_HOURS,
+    GOLD_POLL_INTERVAL_SECONDS,
+    AlsConfig,
+    AlsScheduleConfig,
+)
+from .als_job import (
+    _read_existing_als_marker,
+    purge_legacy_knn_tables,
+    refresh_als_recommendations,
+    resolve_als_delta_path,
+)
 from .catalog import Settings
 from .job import refresh as refresh_analytics
-from .knn_constants import (
-    GOLD_POLL_INTERVAL_SECONDS,
-    ItemKnnConfig,
-    KnnScheduleConfig,
-)
 from .parquet import GoldStore
 
 RETRY_BACKOFF_SECONDS = 300
@@ -30,7 +37,7 @@ def daily_slot_utc(now_utc: datetime, hour_utc: int, minute_utc: int) -> datetim
 
 
 def next_daily_run_utc(now_utc: datetime, hour_utc: int, minute_utc: int) -> datetime:
-    """Tính mốc chạy hàng ngày tiếp theo theo UTC (mặc định 00:45 UTC)."""
+    """Tính mốc chạy hàng ngày tiếp theo theo UTC (mặc định 17:45 UTC = 00:45 UTC+7)."""
     utc_now = now_utc.astimezone(timezone.utc)
     slot = daily_slot_utc(utc_now, hour_utc, minute_utc)
     if utc_now < slot:
@@ -38,8 +45,8 @@ def next_daily_run_utc(now_utc: datetime, hour_utc: int, minute_utc: int) -> dat
     return slot + timedelta(days=1)
 
 
-def _parse_manifest_completed_at(manifest: dict[str, object]) -> datetime | None:
-    raw = manifest.get("completed_at_utc")
+def _parse_completed_at(marker: dict[str, object]) -> datetime | None:
+    raw = marker.get("completed_at_utc")
     if not isinstance(raw, str) or not raw.strip():
         return None
     try:
@@ -51,33 +58,29 @@ def _parse_manifest_completed_at(manifest: dict[str, object]) -> datetime | None
     return parsed.astimezone(timezone.utc)
 
 
-def should_run_knn_on_startup(
-    latest_manifest: dict[str, object] | None,
-    current_hyperparams: dict[str, object],
-    schedule_cfg: KnnScheduleConfig,
+def should_run_als_on_startup(
+    latest_marker: dict[str, object] | None,
+    schedule_cfg: AlsScheduleConfig,
     now_utc: datetime,
 ) -> tuple[bool, str]:
-    """Quyết định có cần chạy Item-KNN ngay lúc khởi động worker hay chờ tới 00:45 UTC kế tiếp."""
-    if latest_manifest is None:
+    """Quyết định có cần chạy Spark ALS ngay lúc khởi động worker hay chờ tới 00:45 UTC+7 kế tiếp."""
+    if latest_marker is None:
         if schedule_cfg.bootstrap_if_empty:
-            return True, "bootstrap_empty_gold"
+            return True, "bootstrap_empty_gold_als"
         return False, "waiting_for_schedule"
-
-    if latest_manifest.get("hyperparameters") != current_hyperparams:
-        return True, "hyperparameters_changed"
 
     if schedule_cfg.mode == "daily" and schedule_cfg.catchup_missed_daily:
         today_slot = daily_slot_utc(
             now_utc, schedule_cfg.daily_hour_utc, schedule_cfg.daily_minute_utc
         )
-        completed_at = _parse_manifest_completed_at(latest_manifest)
+        completed_at = _parse_completed_at(latest_marker)
         if now_utc.astimezone(timezone.utc) >= today_slot and (
             completed_at is None or completed_at < today_slot
         ):
             return True, "catchup_missed_daily_slot"
 
     if schedule_cfg.mode == "interval":
-        completed_at = _parse_manifest_completed_at(latest_manifest)
+        completed_at = _parse_completed_at(latest_marker)
         if completed_at is None:
             return True, "missing_completed_timestamp"
         if (now_utc.astimezone(timezone.utc) - completed_at).total_seconds() >= schedule_cfg.interval_seconds:
@@ -86,12 +89,12 @@ def should_run_knn_on_startup(
     return False, "waiting_for_schedule"
 
 
-def next_knn_deadline_after_success(
+def next_als_deadline_after_success(
     now_utc: datetime,
     scheduled_due_utc: datetime,
-    schedule_cfg: KnnScheduleConfig,
+    schedule_cfg: AlsScheduleConfig,
 ) -> datetime:
-    """Tính mốc chạy tiếp theo sau khi một lượt Item-KNN hoàn tất thành công."""
+    """Tính mốc chạy tiếp theo sau khi một lượt Spark ALS hoàn tất thành công."""
     anchor = max(now_utc.astimezone(timezone.utc), scheduled_due_utc.astimezone(timezone.utc))
     if schedule_cfg.mode == "daily":
         return next_daily_run_utc(
@@ -103,7 +106,7 @@ def next_knn_deadline_after_success(
 
 
 class SharedSparkHolder:
-    """Khởi tạo lười và tái sử dụng đúng 1 SparkSession (<= 4GB) cho cả analytics và Item-KNN."""
+    """Khởi tạo lười và tái sử dụng đúng 1 SparkSession (<= 4GB) cho cả analytics và Spark ALS."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -131,18 +134,16 @@ class SharedSparkHolder:
                 self._spark = None
 
 
-def _run_knn_refresh(rec_store, spark, config, *, force: bool = False):
-    from .knn_job import refresh_recommendations
-
-    return refresh_recommendations(rec_store, spark=spark, config=config, force=force)
+def _run_als_refresh(als_settings: Settings, spark, config: AlsConfig | None, *, force: bool = False):
+    return refresh_als_recommendations(als_settings, spark=spark, config=config, force=force)
 
 
 def run_once(
     target: str,
     analytics_store: GoldStore | None,
-    rec_store: GoldStore | None,
+    als_settings: Settings | None,
     spark_holder: SharedSparkHolder,
-    knn_cfg: ItemKnnConfig | None,
+    als_cfg: AlsConfig | None,
     *,
     force: bool = False,
 ) -> dict[str, object]:
@@ -153,11 +154,11 @@ def run_once(
         spark = spark_holder.get() if engine() == "spark" else None
         results["analytics"] = refresh_analytics(analytics_store, spark=spark)
 
-    if target in ("all", "knn") and rec_store is not None:
-        results["recommendations"] = _run_knn_refresh(
-            rec_store,
+    if target in ("all", "als") and als_settings is not None:
+        results["recommendations"] = _run_als_refresh(
+            als_settings,
             spark=spark_holder.get(),
-            config=knn_cfg,
+            config=als_cfg,
             force=force,
         )
     return results
@@ -167,11 +168,11 @@ def watch_loop(
     *,
     target: str,
     analytics_store: GoldStore | None,
-    rec_store: GoldStore | None,
+    als_settings: Settings | None,
     spark_holder: SharedSparkHolder,
     analytics_interval: int,
-    knn_cfg: ItemKnnConfig | None,
-    schedule_cfg: KnnScheduleConfig | None,
+    als_cfg: AlsConfig | None,
+    schedule_cfg: AlsScheduleConfig | None,
     stop: Event,
     clock=lambda: datetime.now(timezone.utc),
 ) -> None:
@@ -179,30 +180,39 @@ def watch_loop(
 
     now = clock()
     next_analytics: datetime | None = now if target in ("all", "analytics") else None
-    next_knn: datetime | None = None
+    next_als: datetime | None = None
 
-    if target in ("all", "knn") and rec_store is not None and knn_cfg is not None and schedule_cfg is not None:
+    if target in ("all", "als") and als_settings is not None and als_cfg is not None and schedule_cfg is not None:
         try:
-            latest_rec = rec_store.latest()
+            delta_uri = resolve_als_delta_path(als_settings)
+            latest_marker = _read_existing_als_marker(spark_holder.get(), delta_uri)
         except Exception:
-            logging.exception("Could not inspect latest Gold recommendations manifest on startup")
-            latest_rec = None
-        run_now, reason = should_run_knn_on_startup(
-            latest_rec, knn_cfg.to_manifest_dict(), schedule_cfg, now
-        )
+            logging.exception("Could not inspect latest Gold ALS Delta table on startup")
+            latest_marker = None
+        run_now, reason = should_run_als_on_startup(latest_marker, schedule_cfg, now)
         if run_now:
-            next_knn = now
-            logging.info("Scheduling immediate Item-KNN run on startup (reason=%s)", reason)
+            next_als = now
+            logging.info("Scheduling immediate Spark ALS run on startup (reason=%s)", reason)
         elif schedule_cfg.mode == "daily":
-            next_knn = next_daily_run_utc(
+            next_als = next_daily_run_utc(
                 now, schedule_cfg.daily_hour_utc, schedule_cfg.daily_minute_utc
             )
-            logging.info("Item-KNN scheduled daily at %02d:%02d UTC; next run at %s",
-                         schedule_cfg.daily_hour_utc, schedule_cfg.daily_minute_utc, next_knn.isoformat())
+            local_hour = (schedule_cfg.daily_hour_utc + ALS_UTC_OFFSET_HOURS) % 24
+            logging.info(
+                "Spark ALS scheduled daily at %02d:%02d UTC+7 (%02d:%02d UTC); next run at %s",
+                local_hour,
+                schedule_cfg.daily_minute_utc,
+                schedule_cfg.daily_hour_utc,
+                schedule_cfg.daily_minute_utc,
+                next_als.isoformat(),
+            )
         else:
-            next_knn = now + timedelta(seconds=schedule_cfg.interval_seconds)
-            logging.info("Item-KNN scheduled by interval (%ds); next run at %s",
-                         schedule_cfg.interval_seconds, next_knn.isoformat())
+            next_als = now + timedelta(seconds=schedule_cfg.interval_seconds)
+            logging.info(
+                "Spark ALS scheduled by interval (%ds); next run at %s",
+                schedule_cfg.interval_seconds,
+                next_als.isoformat(),
+            )
 
     while not stop.is_set():
         now = clock()
@@ -219,31 +229,31 @@ def watch_loop(
             break
 
         if (
-            next_knn is not None
-            and now >= next_knn
-            and rec_store is not None
-            and knn_cfg is not None
+            next_als is not None
+            and now >= next_als
+            and als_settings is not None
+            and als_cfg is not None
             and schedule_cfg is not None
         ):
-            due_slot = next_knn
+            due_slot = next_als
             try:
-                summary = _run_knn_refresh(
-                    rec_store,
+                summary = _run_als_refresh(
+                    als_settings,
                     spark=spark_holder.get(),
-                    config=knn_cfg,
+                    config=als_cfg,
                 )
-                logging.info("Gold Item-KNN: %s", summary)
-                next_knn = next_knn_deadline_after_success(clock(), due_slot, schedule_cfg)
-                logging.info("Next Gold Item-KNN run scheduled at %s", next_knn.isoformat())
+                logging.info("Gold Spark ALS: %s", summary)
+                next_als = next_als_deadline_after_success(clock(), due_slot, schedule_cfg)
+                logging.info("Next Gold Spark ALS run scheduled at %s", next_als.isoformat())
             except Exception:
                 retry_delay = min(RETRY_BACKOFF_SECONDS, max(1, schedule_cfg.interval_seconds))
-                next_knn = clock() + timedelta(seconds=retry_delay)
-                logging.exception("Gold Item-KNN refresh failed; retry in %d seconds", retry_delay)
+                next_als = clock() + timedelta(seconds=retry_delay)
+                logging.exception("Gold Spark ALS refresh failed; retry in %d seconds", retry_delay)
 
         if stop.is_set():
             break
 
-        deadlines = [d for d in (next_analytics, next_knn) if d is not None]
+        deadlines = [d for d in (next_analytics, next_als) if d is not None]
         if not deadlines:
             break
         remaining = max(0.0, (min(deadlines) - clock()).total_seconds())
@@ -253,12 +263,12 @@ def watch_loop(
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "watch"))
+    parser.add_argument("command", choices=("run", "watch", "purge-knn"))
     parser.add_argument(
         "--target",
-        choices=("all", "analytics", "knn"),
+        choices=("all", "analytics", "als"),
         default=os.getenv("GOLD_TARGET", "all").strip().lower() or "all",
-        help="Chọn chạy cả hai luồng (all), chỉ thống kê (analytics), hoặc chỉ gợi ý Item-KNN (knn).",
+        help="Chọn chạy cả hai luồng (all), chỉ thống kê (analytics), hoặc chỉ gợi ý Spark ALS (als).",
     )
     parser.add_argument(
         "--interval",
@@ -267,42 +277,26 @@ def main(argv: list[str] | None = None) -> None:
         help="Chu kỳ kiểm tra luồng thống kê batch_analysis (giây).",
     )
     parser.add_argument(
-        "--knn-daily-at",
-        default=None,
-        help="Giờ chạy cố định hàng ngày theo UTC của Item-KNN dạng HH:MM (mặc định 00:45).",
-    )
-    parser.add_argument(
-        "--knn-interval",
-        type=int,
-        default=None,
-        help="Ghi đè sang chế độ lặp theo chu kỳ giây cho Item-KNN.",
-    )
-    parser.add_argument(
         "--force",
         action="store_true",
-        help="Ép chạy lại Item-KNN kể cả khi snapshot Silver chưa đổi (dùng cho lệnh run).",
+        help="Ép chạy lại Spark ALS kể cả khi snapshot Silver chưa đổi (dùng cho lệnh run).",
     )
     args = parser.parse_args(argv)
     if args.interval < 1:
         parser.error("interval must be positive")
-    if args.knn_interval is not None and args.knn_interval < 1:
-        parser.error("knn-interval must be positive")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+    if args.command == "purge-knn":
+        summary = purge_legacy_knn_tables(Settings.for_als_recommendations())
+        logging.info("Purged legacy Item-KNN Gold tables: %s", summary)
+        return
+
     base_settings = Settings.from_env()
     analytics_store = GoldStore(base_settings) if args.target in ("all", "analytics") else None
-    rec_store = (
-        GoldStore.for_recommendations(Settings.for_recommendations())
-        if args.target in ("all", "knn")
-        else None
-    )
-    knn_cfg = ItemKnnConfig.from_env() if args.target in ("all", "knn") else None
-    schedule_cfg = (
-        KnnScheduleConfig.from_env(daily_at=args.knn_daily_at, interval_seconds=args.knn_interval)
-        if args.target in ("all", "knn")
-        else None
-    )
+    als_settings = Settings.for_als_recommendations() if args.target in ("all", "als") else None
+    als_cfg = AlsConfig.from_env() if args.target in ("all", "als") else None
+    schedule_cfg = AlsScheduleConfig.from_env() if args.target in ("all", "als") else None
 
     spark_holder = SharedSparkHolder(base_settings)
     try:
@@ -310,9 +304,9 @@ def main(argv: list[str] | None = None) -> None:
             result = run_once(
                 args.target,
                 analytics_store,
-                rec_store,
+                als_settings,
                 spark_holder,
-                knn_cfg,
+                als_cfg,
                 force=args.force,
             )
             logging.info("%s", result["analytics"] if args.target == "analytics" else result)
@@ -325,10 +319,10 @@ def main(argv: list[str] | None = None) -> None:
         watch_loop(
             target=args.target,
             analytics_store=analytics_store,
-            rec_store=rec_store,
+            als_settings=als_settings,
             spark_holder=spark_holder,
             analytics_interval=args.interval,
-            knn_cfg=knn_cfg,
+            als_cfg=als_cfg,
             schedule_cfg=schedule_cfg,
             stop=stop,
         )

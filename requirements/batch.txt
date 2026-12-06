@@ -6,8 +6,7 @@ confluent-kafka>=2.6.0,<3.0.0
 # Storage / MinIO S3 (Consumer Data Lake)
 minio>=7.2.0,<8.0.0
 
-# Task Queue & Cache (Producer Celery Beat & Worker)
-celery[redis]>=5.5.0,<6.0.0
+# Redis client
 redis>=5.0.0
 
 # HTTP & Schema Validation (Last.fm Crawler & JSON Validator)

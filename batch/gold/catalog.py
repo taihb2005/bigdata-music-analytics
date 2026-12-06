@@ -11,9 +11,9 @@ from urllib.parse import urlsplit
 from minio import Minio
 from minio.error import S3Error
 
-from .knn_constants import (
-    DEFAULT_RECOMMENDATIONS_PREFIX,
-    KNN_PIPELINE_VERSION,
+from batch.common.config import (
+    ALS_PIPELINE_VERSION,
+    DEFAULT_ALS_PREFIX,
     RECOMMENDATION_TABLES,
 )
 
@@ -66,8 +66,8 @@ class Settings:
                    os.getenv("GOLD_SILVER_PATH") or source)
 
     @classmethod
-    def for_recommendations(cls):
-        rec_prefix = os.getenv("MINIO_GOLD_RECOMMENDATIONS_PREFIX", DEFAULT_RECOMMENDATIONS_PREFIX)
+    def for_als_recommendations(cls):
+        rec_prefix = os.getenv("MINIO_GOLD_ALS_PREFIX", DEFAULT_ALS_PREFIX)
         return cls.from_env(prefix=rec_prefix)
 
     def with_prefix(self, prefix: str) -> "Settings":
@@ -110,11 +110,11 @@ class GoldCatalog:
 
     @classmethod
     def for_recommendations(cls, settings: Settings | None = None):
-        resolved = settings or Settings.for_recommendations()
+        resolved = settings or Settings.for_als_recommendations()
         return cls(
             resolved,
             expected_tables=RECOMMENDATION_TABLES,
-            valid_pipeline_versions=(KNN_PIPELINE_VERSION,),
+            valid_pipeline_versions=(ALS_PIPELINE_VERSION,),
         )
 
     def key(self, run, suffix):

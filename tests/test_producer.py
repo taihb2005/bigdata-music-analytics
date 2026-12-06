@@ -6,8 +6,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import requests
-from celery.beat import BeatLazyFunc, _evaluate_entry_kwargs
-from celery.schedules import crontab
 
 from batch.bronze.producer.config import DEFAULT_USERS_FILE, Settings, load_users_from_file
 from batch.bronze.producer.demo import DEMO_TRIGGER, DEMO_USER, DemoClient
@@ -48,18 +46,26 @@ class WindowTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_trigger(trigger)
 
-    def test_beat_serializes_trigger_before_worker_runs(self):
-        clock = Mock(return_value=DEMO_TRIGGER)
-        kwargs = _evaluate_entry_kwargs({"username": DEMO_USER, "trigger_time": BeatLazyFunc(clock)})
-        clock.return_value += 7200
-        self.assertEqual(kwargs["trigger_time"], DEMO_TRIGGER)
-        clock.assert_called_once()
+    def test_airflow_shard_uses_supplied_window(self):
+        from batch.airflow_tasks import ingest_user_shard
 
-    def test_task_uses_supplied_window(self):
-        from batch.scheduler.tasks import ingest_user_window
-        with patch("batch.scheduler.tasks.run_window", return_value={}) as run:
-            ingest_user_window.run(DEMO_USER, DEMO_TRIGGER)
-            run.assert_called_once_with(DEMO_USER, DEMO_TRIGGER, publish=True, demo=False)
+        with patch("batch.airflow_tasks.run_batch_window", return_value={"status": "published"}) as run:
+            result = ingest_user_shard(
+                {
+                    "trigger_time": DEMO_TRIGGER,
+                    "demo": False,
+                    "usernames": [DEMO_USER],
+                    "shard_index": 0,
+                    "total_shards": 1,
+                }
+            )
+            run.assert_called_once()
+            args, kwargs = run.call_args
+            self.assertEqual(args[0], (DEMO_USER,))
+            self.assertEqual(args[1], DEMO_TRIGGER)
+            self.assertTrue(kwargs["publish"])
+            self.assertFalse(kwargs["demo"])
+            self.assertEqual(result["status"], "published")
 
 
 class ExtractionTests(unittest.TestCase):
@@ -212,80 +218,36 @@ class SchedulerAndUsersFileTests(unittest.TestCase):
                 self.assertEqual(cfg.users, ("fb_u1", "fb_u2"))
                 self.assertEqual(cfg.resolve_users(), ("fb_u1", "fb_u2"))
 
-    def test_beat_schedule_uses_hourly_file_dispatcher(self):
-        from batch.scheduler.celery_app import INGESTION_QUEUE, SILVER_QUEUE, app
-        from batch.scheduler.tasks import run_hourly_cleaning
-
-        schedule = app.conf.beat_schedule
-        self.assertIn("hourly-ingest-all-users", schedule)
-        entry = schedule["hourly-ingest-all-users"]
-        self.assertEqual(entry["task"], "batch.bronze.producer.enqueue_hourly_users")
-        self.assertEqual(entry["schedule"], crontab(minute=0))
-        self.assertIn("trigger_time", entry["kwargs"])
-        self.assertEqual(entry["options"]["queue"], INGESTION_QUEUE)
-
-        self.assertIn("hourly-bronze-to-silver", schedule)
-        silver_entry = schedule["hourly-bronze-to-silver"]
-        self.assertEqual(silver_entry["task"], "batch.silver.run_hourly_cleaning")
-        self.assertEqual(silver_entry["schedule"], crontab(minute=30))
-        self.assertIn("trigger_time", silver_entry["kwargs"])
-        self.assertEqual(silver_entry["options"]["queue"], SILVER_QUEUE)
-        self.assertNotEqual(INGESTION_QUEUE, SILVER_QUEUE)
-        self.assertEqual(app.conf.task_routes["batch.silver.run_hourly_cleaning"]["queue"], SILVER_QUEUE)
-        self.assertEqual(app.conf.task_routes["batch.silver.vacuum_tables"]["queue"], SILVER_QUEUE)
-        self.assertEqual(app.conf.task_routes["batch.bronze.producer.*"]["queue"], INGESTION_QUEUE)
-        self.assertEqual(app.amqp.router.route({}, "batch.silver.run_hourly_cleaning")["queue"].name, SILVER_QUEUE)
-        self.assertEqual(app.amqp.router.route({}, "batch.silver.vacuum_tables")["queue"].name, SILVER_QUEUE)
-        self.assertEqual(app.amqp.router.route({}, "batch.bronze.producer.enqueue_hourly_users")["queue"].name, INGESTION_QUEUE)
-        self.assertEqual(app.amqp.router.route({}, "batch.bronze.producer.ingest_batch_window")["queue"].name, INGESTION_QUEUE)
-        self.assertEqual(run_hourly_cleaning.autoretry_for, (Exception,))
-        evaluated_silver_kwargs = _evaluate_entry_kwargs(silver_entry["kwargs"])
-        self.assertIsInstance(evaluated_silver_kwargs["trigger_time"], int)
-        self.assertEqual(evaluated_silver_kwargs["trigger_time"] % 3600, 0)
-
-    def test_enqueue_hourly_users_dispatches_four_shards_into_single_batch_run(self):
-        from batch.scheduler.tasks import enqueue_hourly_users
+    def test_plan_producer_shards_dispatches_four_shards_into_single_batch_run(self):
+        from batch.airflow_tasks import plan_producer_shards
 
         with tempfile.TemporaryDirectory() as tmp:
             users_path = Path(tmp) / "users.json"
             users = [{"username": f"u{i}", "status": "A"} for i in range(500)]
             users_path.write_text(json.dumps({"users": users}), encoding="utf-8")
 
-            dispatched_ids = iter(["t1", "t2", "t3", "t4"])
-            mock_delay = Mock(side_effect=lambda **kwargs: Mock(id=next(dispatched_ids)))
             env_settings = Settings(output=Path(tmp) / "out", users_file=users_path)
-            with patch("batch.scheduler.tasks.Settings", return_value=env_settings), \
-                 patch("batch.scheduler.tasks.ingest_batch_window.delay", mock_delay), \
-                 patch("batch.scheduler.tasks.ingest_user_window.delay") as user_delay_mock:
-                result = enqueue_hourly_users.run(trigger_time=DEMO_TRIGGER, users_file=str(users_path))
+            with patch("batch.airflow_tasks.Settings", return_value=env_settings):
+                shards = plan_producer_shards(trigger_time=DEMO_TRIGGER, users_file=str(users_path), workers=4)
 
-            user_delay_mock.assert_not_called()
-            self.assertEqual(mock_delay.call_count, 4)
-            self.assertEqual(result["mode"], "batch")
-            self.assertEqual(result["status"], "dispatched")
-            self.assertEqual(result["usernames_count"], 500)
-            self.assertEqual(result["shards_total"], 4)
-            self.assertEqual(result["shard_sizes"], [125, 125, 125, 125])
-            self.assertEqual(result["task_ids"], ["t1", "t2", "t3", "t4"])
-            self.assertEqual(result["users_file"], str(users_path))
-
-            seen_run_dirs = set()
-            collected_users = []
-            for idx, call in enumerate(mock_delay.call_args_list):
-                kw = call.kwargs
-                seen_run_dirs.add(kw["run_dir"])
-                self.assertEqual(kw["shard_index"], idx)
-                self.assertEqual(kw["total_shards"], 4)
-                self.assertEqual(kw["trigger_time"], DEMO_TRIGGER)
-                collected_users.extend(kw["usernames"])
+            self.assertEqual(len(shards), 4)
+            self.assertEqual([len(s["usernames"]) for s in shards], [125, 125, 125, 125])
+            seen_run_dirs = {s["run_dir"] for s in shards}
             self.assertEqual(len(seen_run_dirs), 1)
+            collected_users = []
+            for idx, shard in enumerate(shards):
+                self.assertEqual(shard["shard_index"], idx)
+                self.assertEqual(shard["total_shards"], 4)
+                self.assertEqual(shard["trigger_time"], DEMO_TRIGGER)
+                self.assertEqual(shard["users_file"], str(users_path))
+                collected_users.extend(shard["usernames"])
             self.assertEqual(sorted(collected_users), sorted(f"u{i}" for i in range(500)))
-            summary_on_disk = json.loads((Path(result["run_dir"]) / "summary.json").read_text(encoding="utf-8"))
+            summary_on_disk = json.loads((Path(shards[0]["run_dir"]) / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summary_on_disk["shards_total"], 4)
             self.assertEqual(summary_on_disk["usernames_count"], 500)
 
-    def test_enqueue_hourly_users_single_worker_runs_inline(self):
-        from batch.scheduler.tasks import enqueue_hourly_users
+    def test_plan_producer_shards_single_worker_produces_one_shard(self):
+        from batch.airflow_tasks import ingest_user_shard, plan_producer_shards
 
         with tempfile.TemporaryDirectory() as tmp:
             users_path = Path(tmp) / "users.json"
@@ -293,48 +255,45 @@ class SchedulerAndUsersFileTests(unittest.TestCase):
                 json.dumps({"users": [{"username": "u1", "status": "A"}, {"username": "u2", "status": "I"}]}),
                 encoding="utf-8",
             )
-            fake_summary = {"mode": "batch", "usernames_count": 2, "events": 5, "status": "published"}
-            with patch("batch.scheduler.tasks.run_batch_window", return_value=fake_summary) as batch_mock, \
-                 patch("batch.scheduler.tasks.ingest_user_window.delay") as delay_mock:
-                summary = enqueue_hourly_users.run(trigger_time=DEMO_TRIGGER, users_file=str(users_path), workers=1)
+            env_settings = Settings(output=Path(tmp) / "out", users_file=users_path)
+            with patch("batch.airflow_tasks.Settings", return_value=env_settings):
+                shards = plan_producer_shards(trigger_time=DEMO_TRIGGER, users_file=str(users_path), workers=1)
 
-            delay_mock.assert_not_called()
+            self.assertEqual(len(shards), 1)
+            fake_summary = {"mode": "batch", "usernames_count": 2, "events": 5, "status": "published"}
+            with patch("batch.airflow_tasks.Settings", return_value=env_settings), \
+                 patch("batch.airflow_tasks.run_batch_window", return_value=fake_summary) as batch_mock:
+                summary = ingest_user_shard(shards[0])
+
             batch_mock.assert_called_once()
             args, kwargs = batch_mock.call_args
-            self.assertEqual(args[0], ["u1", "u2"])
+            self.assertEqual(args[0], ("u1", "u2"))
             self.assertEqual(args[1], DEMO_TRIGGER)
             self.assertTrue(kwargs["publish"])
             self.assertEqual(summary["users_file"], str(users_path))
 
-    def test_run_hourly_cleaning_targets_previous_hour_window(self):
-        from batch.scheduler.tasks import run_hourly_cleaning
+    def test_run_bronze_to_silver_targets_previous_hour_window(self):
+        from batch.airflow_tasks import run_bronze_to_silver
 
         fake_report = Mock()
         fake_report.to_dict.return_value = {"run_id": "silver_test", "status": "succeeded", "input_files": []}
-        fake_vacuum_async = Mock(id="vac-task-123")
-        with patch("batch.silver.job.BronzeToSilverJob.run", return_value=fake_report), \
-             patch("batch.scheduler.tasks.vacuum_silver_tables.delay", return_value=fake_vacuum_async) as vacuum_delay:
-            result = run_hourly_cleaning.run(trigger_time=DEMO_TRIGGER)
+        with patch("batch.silver.job.BronzeToSilverJob.run", return_value=fake_report):
+            result = run_bronze_to_silver(trigger_time=DEMO_TRIGGER)
 
-        vacuum_delay.assert_called_once_with()
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(result["target_trigger_time"], DEMO_TRIGGER)
         self.assertEqual(result["target_window_start"], DEMO_TRIGGER - 3600)
         self.assertEqual(result["target_window_end"], DEMO_TRIGGER)
-        self.assertEqual(result["vacuum_task_id"], "vac-task-123")
 
-    def test_run_hourly_cleaning_does_not_schedule_vacuum_on_failure(self):
-        from batch.scheduler.tasks import run_hourly_cleaning
+    def test_run_bronze_to_silver_propagates_failure(self):
+        from batch.airflow_tasks import run_bronze_to_silver
 
-        with patch("batch.silver.job.BronzeToSilverJob.run", side_effect=RuntimeError("silver failed")), \
-             patch("batch.scheduler.tasks.vacuum_silver_tables.delay") as vacuum_delay:
+        with patch("batch.silver.job.BronzeToSilverJob.run", side_effect=RuntimeError("silver failed")):
             with self.assertRaises(RuntimeError):
-                run_hourly_cleaning.run(trigger_time=DEMO_TRIGGER)
-
-        vacuum_delay.assert_not_called()
+                run_bronze_to_silver(trigger_time=DEMO_TRIGGER)
 
     def test_vacuum_silver_tables_task_runs_with_default_24h_retention(self):
-        from batch.scheduler.tasks import vacuum_silver_tables
+        from batch.airflow_tasks import vacuum_silver_tables
 
         with tempfile.TemporaryDirectory() as tmp:
             lock_path = Path(tmp) / ".silver_job.lock"
@@ -348,13 +307,12 @@ class SchedulerAndUsersFileTests(unittest.TestCase):
             }
             with patch("batch.common.config.BatchSilverConfig.from_env_and_args", return_value=fake_cfg), \
                  patch("batch.silver.delta_writer.DeltaLakeManager", return_value=fake_manager):
-                res = vacuum_silver_tables.run()
+                res = vacuum_silver_tables()
 
         fake_manager.vacuum_silver_tables.assert_called_once_with(
             retention_hours=24,
             dry_run=False,
             include_quality=True,
-            include_demo=True,
         )
         self.assertEqual(res["retention_hours"], 24)
         self.assertEqual(res["total_deleted_files"], 0)

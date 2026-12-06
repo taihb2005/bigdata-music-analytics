@@ -157,12 +157,11 @@ class AnalyticsReader:
     def gold_recommendations_result(self, parts, query):
         if self.gold_rec is None:
             raise ApiError(503, "API chưa cấu hình kho Gold")
-        from batch.gold.catalog import RUN_ID
-        from batch.gold.knn_constants import (
-            ITEM_SIMILAR_TRACKS_TABLE,
+        from batch.common.config import (
             RECOMMENDATION_TABLES,
             USER_RECOMMENDATIONS_TABLE,
         )
+        from batch.gold.catalog import RUN_ID
 
         if len(parts) > 1 or (parts and parts[0] not in RECOMMENDATION_TABLES):
             raise ApiError(404, "Không có bảng gợi ý Gold này")
@@ -182,18 +181,14 @@ class AnalyticsReader:
                 return manifest
             table = parts[0]
             user_id = query.get("user_id", [""])[0].strip()
-            track_id = query.get("track_id", [""])[0].strip()
             if user_id and table != USER_RECOMMENDATIONS_TABLE:
                 raise ApiError(400, "Bảng này không có bộ lọc user_id")
-            if track_id and table != ITEM_SIMILAR_TRACKS_TABLE:
-                raise ApiError(400, "Bảng này không có bộ lọc track_id")
             return self.gold_rec.page(
                 manifest,
                 table,
                 offset,
                 limit,
                 user_id=user_id or None,
-                track_id=track_id or None,
             )
         except ApiError:
             raise
@@ -288,10 +283,11 @@ def main() -> None:
     gold_rec = None
     try:
         from batch.gold.catalog import Settings
+        from batch.gold.delta_recommendations import DeltaRecommendationStore
         from batch.gold.parquet import GoldStore
 
         gold = GoldStore(Settings.from_env())
-        gold_rec = GoldStore.for_recommendations(Settings.for_recommendations())
+        gold_rec = DeltaRecommendationStore(Settings.for_als_recommendations())
     except (ImportError, ValueError) as exc:
         print(f"Gold API chưa sẵn sàng ({type(exc).__name__})", file=sys.stderr)
     server = ThreadingHTTPServer(

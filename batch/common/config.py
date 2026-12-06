@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -637,3 +637,172 @@ class BatchSilverConfig:
             if getattr(args, "reprocess_all", None) is True:
                 cfg.reprocess_all = True
         return cfg
+
+
+# ==============================================================================
+# 6. Batch Gold Spark ALS & Delta Lake Configuration
+# ==============================================================================
+GOLD_CONTAINER_MEMORY_LIMIT = "4g"
+SPARK_MASTER_DEFAULT = "local[2]"
+SPARK_DRIVER_MEMORY = "2200m"
+SPARK_DRIVER_MAX_RESULT_SIZE = "256m"
+SPARK_JVM_EXTRA_OPTIONS = (
+    "-XX:+UseG1GC "
+    "-XX:MaxGCPauseMillis=200 "
+    "-XX:MaxDirectMemorySize=384m "
+    "-XX:MaxMetaspaceSize=256m "
+    "-XX:ReservedCodeCacheSize=128m"
+)
+SPARK_MEMORY_FRACTION = 0.60
+SPARK_MEMORY_STORAGE_FRACTION = 0.30
+SPARK_ANALYTICS_SHUFFLE_PARTITIONS = 4
+SPARK_ALS_SHUFFLE_PARTITIONS = 8
+SPARK_BROADCAST_THRESHOLD = "2m"
+SPARK_DELTA_SNAPSHOT_PARTITIONS = 4
+
+S3A_CONNECTION_MAX = 32
+S3A_THREADS_MAX = 16
+S3A_READAHEAD_RANGE = "2M"
+S3A_FAST_UPLOAD_BUFFER = "disk"
+
+ALS_PIPELINE_VERSION = 1
+USER_RECOMMENDATIONS_TABLE = "user_recommendations"
+DEFAULT_ALS_PREFIX = "user_recommendations"
+DEFAULT_LEGACY_KNN_PREFIX = "recommendations"
+RECOMMENDATION_TABLES = (USER_RECOMMENDATIONS_TABLE,)
+
+ALS_LOOKBACK_DAYS = 7
+ALS_HALF_LIFE_DAYS = 3.0
+ALS_ALPHA_LOVE = 0.50
+
+ALS_RANK = 24
+ALS_MAX_ITER = 10
+ALS_REG_PARAM = 0.1
+ALS_ALPHA = 10.0
+ALS_NUM_BLOCKS = 8
+ALS_TOP_N_RECOMMENDATIONS = 20
+ALS_TRENDING_FALLBACK_LIMIT = 100
+ALS_SCORE_ROUND_DECIMALS = 4
+ALS_INCLUDE_DIM_USER_COLD_START = True
+
+GOLD_POLL_INTERVAL_SECONDS = 900
+ALS_SCHEDULE_MODE = "daily"
+ALS_DAILY_HOUR_UTC = 17
+ALS_DAILY_MINUTE_UTC = 45
+ALS_UTC_OFFSET_HOURS = 7
+ALS_BOOTSTRAP_IF_EMPTY = True
+ALS_CATCHUP_MISSED_DAILY = True
+
+
+def _env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = int(raw.strip())
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}")
+    return value
+
+
+def _env_float(name: str, default: float, *, minimum: float | None = None) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = float(raw.strip())
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    return value
+
+
+def _env_bool_strict(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    lowered = raw.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean")
+
+
+@dataclass(frozen=True)
+class AlsConfig:
+    """Siêu tham số Spark ALS (7 ngày), trọng số xu hướng và cấu hình Top-20."""
+
+    lookback_days: int = ALS_LOOKBACK_DAYS
+    half_life_days: float = ALS_HALF_LIFE_DAYS
+    alpha_love: float = ALS_ALPHA_LOVE
+    rank: int = ALS_RANK
+    max_iter: int = ALS_MAX_ITER
+    reg_param: float = ALS_REG_PARAM
+    alpha: float = ALS_ALPHA
+    num_blocks: int = ALS_NUM_BLOCKS
+    top_n: int = ALS_TOP_N_RECOMMENDATIONS
+    trending_limit: int = ALS_TRENDING_FALLBACK_LIMIT
+    score_round_decimals: int = ALS_SCORE_ROUND_DECIMALS
+    include_dim_user_cold_start: bool = ALS_INCLUDE_DIM_USER_COLD_START
+
+    @classmethod
+    def from_env(cls) -> "AlsConfig":
+        load_env()
+        return cls(
+            lookback_days=_env_int("GOLD_ALS_LOOKBACK_DAYS", ALS_LOOKBACK_DAYS, minimum=1),
+            half_life_days=_env_float("GOLD_ALS_HALF_LIFE_DAYS", ALS_HALF_LIFE_DAYS, minimum=0.1),
+            alpha_love=_env_float("GOLD_ALS_ALPHA_LOVE", ALS_ALPHA_LOVE, minimum=0.0),
+            rank=_env_int("GOLD_ALS_RANK", ALS_RANK, minimum=2),
+            max_iter=_env_int("GOLD_ALS_MAX_ITER", ALS_MAX_ITER, minimum=1),
+            reg_param=_env_float("GOLD_ALS_REG_PARAM", ALS_REG_PARAM, minimum=0.0),
+            alpha=_env_float("GOLD_ALS_ALPHA", ALS_ALPHA, minimum=0.0),
+            num_blocks=_env_int("GOLD_ALS_NUM_BLOCKS", ALS_NUM_BLOCKS, minimum=1),
+            top_n=_env_int("GOLD_ALS_TOP_N", ALS_TOP_N_RECOMMENDATIONS, minimum=1),
+            trending_limit=_env_int("GOLD_ALS_TRENDING_LIMIT", ALS_TRENDING_FALLBACK_LIMIT, minimum=20),
+            score_round_decimals=_env_int("GOLD_ALS_SCORE_ROUND_DECIMALS", ALS_SCORE_ROUND_DECIMALS, minimum=1),
+            include_dim_user_cold_start=_env_bool_strict("GOLD_ALS_INCLUDE_DIM_USER", ALS_INCLUDE_DIM_USER_COLD_START),
+        )
+
+    def to_metadata_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AlsScheduleConfig:
+    """Cấu hình lịch chạy Spark ALS (mặc định 00:45 UTC+7 = 17:45 UTC hằng ngày)."""
+
+    mode: str = ALS_SCHEDULE_MODE
+    daily_hour_utc: int = ALS_DAILY_HOUR_UTC
+    daily_minute_utc: int = ALS_DAILY_MINUTE_UTC
+    interval_seconds: int = 86400
+    bootstrap_if_empty: bool = ALS_BOOTSTRAP_IF_EMPTY
+    catchup_missed_daily: bool = ALS_CATCHUP_MISSED_DAILY
+
+    @classmethod
+    def from_env(cls) -> "AlsScheduleConfig":
+        load_env()
+        mode = (os.getenv("GOLD_ALS_SCHEDULE_MODE") or ALS_SCHEDULE_MODE).strip().lower()
+        if mode not in ("daily", "interval"):
+            raise ValueError("GOLD_ALS_SCHEDULE_MODE must be 'daily' or 'interval'")
+
+        daily_time_utc7 = (os.getenv("GOLD_ALS_DAILY_TIME_UTC7") or "").strip()
+        if daily_time_utc7:
+            parts = daily_time_utc7.split(":")
+            if len(parts) != 2:
+                raise ValueError("GOLD_ALS_DAILY_TIME_UTC7 must be HH:MM")
+            hour_local, minute = int(parts[0]), int(parts[1])
+            if not (0 <= hour_local <= 23 and 0 <= minute <= 59):
+                raise ValueError("GOLD_ALS_DAILY_TIME_UTC7 out of range")
+            hour = (hour_local - ALS_UTC_OFFSET_HOURS) % 24
+        else:
+            hour = _env_int("GOLD_ALS_DAILY_HOUR_UTC", ALS_DAILY_HOUR_UTC, minimum=0, maximum=23)
+            minute = _env_int("GOLD_ALS_DAILY_MINUTE_UTC", ALS_DAILY_MINUTE_UTC, minimum=0, maximum=59)
+
+        return cls(
+            mode=mode,
+            daily_hour_utc=hour,
+            daily_minute_utc=minute,
+            interval_seconds=_env_int("GOLD_ALS_INTERVAL_SECONDS", 86400, minimum=60),
+            bootstrap_if_empty=_env_bool_strict("GOLD_ALS_BOOTSTRAP_IF_EMPTY", ALS_BOOTSTRAP_IF_EMPTY),
+            catchup_missed_daily=_env_bool_strict("GOLD_ALS_CATCHUP_MISSED_DAILY", ALS_CATCHUP_MISSED_DAILY),
+        )
