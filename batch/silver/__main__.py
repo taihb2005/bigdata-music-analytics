@@ -144,7 +144,7 @@ def main() -> None:
             vacuum_report = DeltaLakeManager(config).vacuum_silver_tables(
                 retention_hours=config.vacuum_retention_hours,
                 dry_run=bool(args.dry_run),
-                include_quality=config.push_include_quality,
+                include_quality=config.push_include_quality
             )
         print(json.dumps(vacuum_report, ensure_ascii=False, indent=2), flush=True)
         return

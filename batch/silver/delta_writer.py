@@ -356,9 +356,8 @@ class DeltaLakeManager:
         retention_hours: int | None = None,
         dry_run: bool = False,
         include_quality: bool = True,
-        include_demo: bool = True,
     ) -> dict[str, Any]:
-        """Chạy VACUUM cho toàn bộ bảng Delta tầng Silver (và tùy chọn Quality, Demo)."""
+        """Chạy VACUUM cho toàn bộ bảng Delta tầng Silver (và tùy chọn Quality)."""
         eff_retention = self.config.vacuum_retention_hours if retention_hours is None else int(retention_hours)
         if eff_retention < 0:
             raise ValueError("retention_hours must be >= 0")
@@ -375,19 +374,6 @@ class DeltaLakeManager:
             )
             tables_report[tname] = deleted
             total_deleted += len(deleted)
-
-            if include_demo:
-                demo_uri = self.table_uri(tname, is_demo=True)
-                demo_opts = _build_storage_options(self.config, demo_uri)
-                if DeltaTable.is_deltatable(demo_uri, storage_options=demo_opts):
-                    demo_deleted = self.vacuum_table(
-                        tname,
-                        retention_hours=eff_retention,
-                        dry_run=dry_run,
-                        is_demo=True,
-                    )
-                    tables_report[f"demo/{tname}"] = demo_deleted
-                    total_deleted += len(demo_deleted)
 
         if include_quality:
             for tname in QUALITY_TABLE_SPECS:

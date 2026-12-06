@@ -171,7 +171,6 @@ def vacuum_silver_tables(
     retention_hours=None,
     dry_run=False,
     include_quality=True,
-    include_demo=True,
 ):
     """Chạy VACUUM các bảng Delta tầng Silver để loại bỏ file không được tham chiếu quá ngưỡng retention."""
     from filelock import FileLock
@@ -187,7 +186,6 @@ def vacuum_silver_tables(
             retention_hours=eff_retention,
             dry_run=bool(dry_run),
             include_quality=bool(include_quality),
-            include_demo=bool(include_demo),
         )
     logger.info(
         "Completed Silver VACUUM (retention_hours=%s, dry_run=%s, total_deleted_files=%s)",
