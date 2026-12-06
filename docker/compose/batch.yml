@@ -20,6 +20,7 @@ services:
       kafka:
         condition: service_healthy
     restart: "no"
+    mem_limit: 256m
     networks:
       - music-net
 
@@ -31,6 +32,7 @@ services:
       dockerfile: docker/batch.Dockerfile
     container_name: batch_consumer
     restart: unless-stopped
+    mem_limit: 512m
     command:
       - python
       - -m
@@ -69,6 +71,7 @@ services:
   app:
     profiles: ["tools"]
     image: music-batch:local
+    mem_limit: 512m
     build:
       context: .
       dockerfile: docker/batch.Dockerfile

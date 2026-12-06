@@ -35,7 +35,23 @@ services:
     command:
       - /opt/spark/bin/spark-submit
       - --master
-      - local[*]
+      - ${STREAM_SPARK_MASTER:-local[2]}
+      - --driver-memory
+      - ${STREAM_SPARK_DRIVER_MEMORY:-768m}
+      - --conf
+      - spark.driver.maxResultSize=128m
+      - --conf
+      - spark.driver.extraJavaOptions=-XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:MaxDirectMemorySize=192m -XX:MaxMetaspaceSize=192m -XX:ReservedCodeCacheSize=96m
+      - --conf
+      - spark.memory.fraction=0.55
+      - --conf
+      - spark.memory.storageFraction=0.25
+      - --conf
+      - spark.sql.shuffle.partitions=2
+      - --conf
+      - spark.ui.enabled=false
+      - --conf
+      - spark.ui.showConsoleProgress=false
       - --conf
       - spark.jars.ivy=/tmp/.ivy2
       - --conf
@@ -50,7 +66,7 @@ services:
       - --starting-offsets
       - earliest
       - --max-offsets-per-trigger
-      - "2000"
+      - ${STREAM_MAX_OFFSETS_PER_TRIGGER:-1000}
       - --hbase-host
       - hbase
       - --redis-url
@@ -62,6 +78,7 @@ services:
     environment:
       PYTHONPATH: /opt/app
       REDIS_PASSWORD: ${REDIS_PASSWORD}
+      MALLOC_ARENA_MAX: "2"
     depends_on:
       redis:
         condition: service_healthy
@@ -70,7 +87,8 @@ services:
       kafka-init:
         condition: service_completed_successfully
     restart: unless-stopped
-    mem_limit: 3g
+    mem_limit: ${STREAM_SPARK_MEM_LIMIT:-1536m}
+    memswap_limit: ${STREAM_SPARK_MEM_LIMIT:-1536m}
     networks:
       - music-net
 

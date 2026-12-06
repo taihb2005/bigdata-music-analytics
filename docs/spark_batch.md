@@ -1,48 +1,46 @@
-# Chạy Gold với Spark (Thống kê & Gợi ý Item-KNN trong 4GB RAM)
+# Chạy Batch Silver & Gold với Spark (Giới hạn toàn bộ Pipeline trong máy Linux 12GB RAM)
 
-Worker `gold-worker` dùng Spark 3.5.6, Delta Lake 3.3.3 và Java 17 trong image `music-gold:local`, chạy bên trong giới hạn cứng `4GB RAM` (`mem_limit: 4g`, `spark.driver.memory=2200m`). Một tiến trình `SparkSession` duy nhất điều phối tuần tự hai luồng dữ liệu từ snapshot cố định (`versionAsOf`) của tầng Silver:
+Toàn bộ luồng xử lý Batch nặng (**Silver làm sạch + Delta VACUUM + Gold Analytics + Gold Spark ALS**) dùng chung **Spark 3.5.6 + Delta Lake 3.3.3 + Java 17** bên trong image `music-airflow:local`, được điều phối tuần tự qua worker `airflow-spark-worker` (`-q silver,gold --concurrency 1`) dưới trần cứng **`2560m` (2.5 GB RAM)** (`spark.driver.memory=1024m`, `spark.memory.fraction=0.55`, `spark.memory.storageFraction=0.20`, `MaxDirectMemorySize=160m`, `MaxMetaspaceSize=192m`, `ReservedCodeCacheSize=64m`, `MALLOC_ARENA_MAX=2`, `StorageLevel.DISK_ONLY`).
 
-1. **Thống kê thói quen & thể loại (`gold/batch_analysis/<run_id>/`):** Kiểm tra mỗi `GOLD_INTERVAL_SECONDS` (mặc định `900` giây), tổng hợp 12 bảng báo cáo theo UTC và công bố `_manifest.json` v4.
-2. **Gợi ý bài hát Pruned Item-KNN (`gold/recommendations/<run_id>/`):** Lập lịch chạy tự động lúc **`00:45 UTC` mỗi ngày** (ngay sau khi job làm sạch Silver `00:30 UTC` chốt xong trọn bộ dữ liệu của ngày hôm trước), phủ 100% người dùng trong Data Lake (`silver/fact_listen` hợp nhất với `silver/dim_user` nếu có) và xuất hai bảng Parquet:
-   - `user_recommendations`: Top-N bài hát gợi ý cho từng người dùng (kết hợp khám phá bài mới, nghe lặp lại có kiểm soát `REPEAT_GAMMA` và bù `GlobalPopularity` cho user mới / ít dữ liệu).
-   - `item_similar_tracks`: Top-K bài hát tương đồng nhất cho từng bài hát theo Shrunk Cosine.
+## 1. Luồng Silver bằng Spark (`SILVER_ENGINE=spark`)
 
-Toàn bộ hằng số cố định của mô hình Item-KNN, kích thước lô chấm điểm, lịch chạy hàng ngày và ngân sách bộ nhớ Spark 4GB được quản lý tập trung tại `batch/gold/knn_constants.py`. Khi chỉnh sửa hằng số mô hình trong file này và khởi động lại `gold-worker`, hệ thống tự nhận diện thay đổi cấu hình so với manifest gần nhất và huấn luyện bản mới.
+1. **Stage 1 — Đọc streaming & Staging Snappy Parquet theo chunk (`batch/silver/spark_staging.py`):**
+   - Đọc streaming từng dòng từ `.jsonl.gz` (không `gz.read()` toàn bộ file vào RAM).
+   - Kiểm tra hợp đồng (`validate_raw_line`) và chuẩn hóa (`transform_valid_event`) giữ nguyên 100% logic thống nhất ID và lưu `raw_bytes_b64` khi lỗi UTF-8.
+   - Ghi đệm ra các file Snappy Parquet tạm theo từng lô `SILVER_PARSE_CHUNK_ROWS` (mặc định `5000` dòng), cô lập nguyên tử từng file để loại sạch file Gzip hỏng vào `failed_files`.
+2. **Stage 2 — Spark SQL & Delta MERGE thuần JVM (`batch/silver/spark_delta_writer.py`, `batch/silver/spark_job.py`):**
+   - Không dùng Python UDF / không fork thêm `pyspark.worker`.
+   - Khử trùng `listen_versions` và `fact_listen` bằng Spark Window trên `DISK_ONLY`; đếm `already_present` bằng `left_semi` join (không tải cột `event_id` về Python).
+   - Chọn snapshot mới nhất và coalesce trường tùy chọn cho 5 bảng Dimension/Stats cả trong batch lẫn trực tiếp trong `DeltaTable.merge` trên bảng đích.
+   - Sau mỗi lượt chạy hoặc `VACUUM`, `spark.stop()` tự động giải phóng toàn bộ bộ nhớ JVM trả về hệ điều hành.
 
-## Chạy bằng Compose
+## 2. Ngân sách RAM Toàn hệ thống (`--profile all`, 12GB Linux Server)
 
-Đặt `GOLD_SILVER_PATH` và `GOLD_MINIO_ENDPOINT` theo nơi lưu dữ liệu hiện có (ví dụ `s3a://silver/fact_listen` và `minio:9000`).
+| Nhóm | Service | `mem_limit` | Giới hạn nội bộ (JVM / Process) |
+| :--- | :--- | :--- | :--- |
+| **Infra** | `kafka` | `768m` | `KAFKA_HEAP_OPTS="-Xms256m -Xmx512m"` |
+| | `minio` | `384m` | `GOMEMLIMIT=300MiB` |
+| | `redis` | `384m` | `--maxmemory 256mb` |
+| | `hbase` | `1536m` | `HBASE_HEAPSIZE=512`, `-XX:+UseG1GC` |
+| **Airflow** | `airflow-postgres` | `384m` | `shared_buffers=64MB`, `work_mem=4MB` |
+| | `airflow-apiserver` | `640m` | `AIRFLOW__API__WORKERS=1` |
+| | `airflow-scheduler` | `512m` | `AIRFLOW__SCHEDULER__PARSING_PROCESSES=1` |
+| | `airflow-dag-processor` | `384m` | `AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES=1` |
+| | `airflow-triggerer` | `256m` | Idle nhẹ |
+| | `airflow-worker` (`ingestion`) | `640m` | `--concurrency 2` (thuần Python) |
+| | `airflow-spark-worker` (`silver,gold`) | `2560m` | `--concurrency 1`, `local[2]`, `driver.memory=1024m`, `MALLOC_ARENA_MAX=2` |
+| **Stream** | `spark-speed-layer` | `1536m` | `local[2]`, `--driver-memory 768m`, `maxOffsetsPerTrigger=1000` |
+| **Serving** | `api`, `dashboard` | `256m`, `384m` | Tổng toàn bộ `--profile all`: **`10,624m` (~10.38 GB)** |
 
-```powershell
-docker compose --profile gold build gold-worker api
-docker compose --profile gold run --rm --no-deps gold-worker python -m scripts.check_spark_migration
-docker compose --profile gold up -d --no-deps api gold-worker
-```
+## 3. Kiểm thử Spark Silver & Gold (khóa cứng 2.5GB RAM)
 
-Chạy thủ công một lượt Item-KNN ngay lập tức (không chờ tới `00:45 UTC`):
-
-```powershell
-docker compose --profile gold run --rm --no-deps gold-worker python -m batch.gold run --target knn
-# Thêm --force nếu muốn ép huấn luyện lại dù snapshot Silver chưa đổi:
-docker compose --profile gold run --rm --no-deps gold-worker python -m batch.gold run --target knn --force
-```
-
-## Truy vấn HTTP API Gợi ý
-
-```powershell
-# Xem manifest mới nhất của luồng Item-KNN (số user, số cạnh KNN, siêu tham số)
-Invoke-RestMethod 'http://localhost:8001/batch/gold/recommendations'
-
-# Tra cứu danh sách bài hát gợi ý của một user cụ thể
-Invoke-RestMethod 'http://localhost:8001/batch/gold/recommendations/user_recommendations?user_id=mudduck&limit=20'
-
-# Tra cứu danh sách bài hát tương tự của một track_id
-Invoke-RestMethod 'http://localhost:8001/batch/gold/recommendations/item_similar_tracks?track_id=t:0123456789abcdef&limit=10'
-```
-
-## Kiểm thử Gold (khóa cứng 4GB RAM)
-
-```powershell
-docker run --rm --memory=4g --memory-swap=4g --mount "type=bind,source=${PWD}/tests,target=/app/tests,readonly" music-gold:local python -m unittest tests.test_gold tests.test_gold_item_knn -q
-docker run --rm --memory=4g --memory-swap=4g --mount "type=bind,source=${PWD}/tests,target=/app/tests,readonly" -e RUN_BATCH_SPARK_TEST=1 music-gold:local python -m unittest tests.test_spark_batch tests.test_gold_item_knn -v
+```bash
+docker compose --profile batch build airflow-spark-worker
+docker run --rm --memory=2560m --memory-swap=2560m \
+  -v "${PWD}/tests:/opt/airflow/app/tests:ro" \
+  -e RUN_BATCH_SPARK_TEST=1 \
+  -e BATCH_SPARK_DRIVER_MEMORY=1024m \
+  -e MALLOC_ARENA_MAX=2 \
+  -e SILVER_ENGINE=spark \
+  music-airflow:local python -m unittest tests.test_silver_spark tests.test_spark_batch tests.test_gold_als -v
 ```

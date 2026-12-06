@@ -189,19 +189,34 @@ def vacuum_silver_tables(
     from filelock import FileLock
 
     from batch.common.config import BatchSilverConfig
-    from batch.silver.delta_writer import DeltaLakeManager
 
     config = BatchSilverConfig.from_env_and_args()
     eff_retention = config.vacuum_retention_hours if retention_hours is None else int(retention_hours)
     config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(config.lock_file_path), timeout=60):
-        report = DeltaLakeManager(config).vacuum_silver_tables(
-            retention_hours=eff_retention,
-            dry_run=bool(dry_run),
-            include_quality=bool(include_quality),
-        )
+        if config.engine == "spark":
+            from batch.silver.spark_delta_writer import SparkDeltaLakeManager
+
+            manager = SparkDeltaLakeManager(config)
+            try:
+                report = manager.vacuum_silver_tables(
+                    retention_hours=eff_retention,
+                    dry_run=bool(dry_run),
+                    include_quality=bool(include_quality),
+                )
+            finally:
+                manager.close()
+        else:
+            from batch.silver.delta_writer import DeltaLakeManager
+
+            report = DeltaLakeManager(config).vacuum_silver_tables(
+                retention_hours=eff_retention,
+                dry_run=bool(dry_run),
+                include_quality=bool(include_quality),
+            )
     logger.info(
-        "Completed Silver VACUUM (retention_hours=%s, dry_run=%s, total_deleted_files=%s)",
+        "Completed Silver VACUUM (engine=%s, retention_hours=%s, dry_run=%s, total_deleted_files=%s)",
+        config.engine,
         report["retention_hours"],
         report["dry_run"],
         report["total_deleted_files"],

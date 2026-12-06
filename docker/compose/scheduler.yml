@@ -29,6 +29,13 @@ x-airflow-common: &airflow-common
     QUALITY_BASE_PATH: /app/data/delta/quality
     DEMO_SILVER_BASE_PATH: /app/data/delta/silver_demo
     SILVER_LOCK_FILE: /app/data/delta/.silver_job.lock
+    SILVER_ENGINE: ${SILVER_ENGINE:-spark}
+    SILVER_PARSE_CHUNK_ROWS: ${SILVER_PARSE_CHUNK_ROWS:-5000}
+    SILVER_SPARK_SHUFFLE_PARTITIONS: ${SILVER_SPARK_SHUFFLE_PARTITIONS:-4}
+    BATCH_SPARK_MASTER: ${BATCH_SPARK_MASTER:-local[2]}
+    BATCH_SPARK_DRIVER_MEMORY: ${BATCH_SPARK_DRIVER_MEMORY:-1024m}
+    BATCH_SPARK_SHUFFLE_PARTITIONS: ${BATCH_SPARK_SHUFFLE_PARTITIONS:-4}
+    MALLOC_ARENA_MAX: "2"
     PRODUCER_OUTPUT_DIR: /app/output
     LASTFM_USERS_FILE: /app/dataset/users/showoffs_all_users.json
   volumes:
@@ -53,6 +60,8 @@ services:
     profiles: ["batch", "all"]
     image: postgres:16
     container_name: airflow_postgres
+    mem_limit: ${AIRFLOW_POSTGRES_MEM_LIMIT:-384m}
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "work_mem=4MB", "-c", "max_connections=60"]
     environment:
       POSTGRES_USER: ${AIRFLOW_POSTGRES_USER}
       POSTGRES_PASSWORD: ${AIRFLOW_POSTGRES_PASSWORD}
@@ -95,6 +104,10 @@ services:
     <<: *airflow-common
     container_name: airflow_apiserver
     command: api-server
+    mem_limit: ${AIRFLOW_APISERVER_MEM_LIMIT:-640m}
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__API__WORKERS: "1"
     ports:
       - "${AIRFLOW_PORT}:8080"
     healthcheck:
@@ -114,6 +127,10 @@ services:
     <<: *airflow-common
     container_name: airflow_scheduler
     command: scheduler
+    mem_limit: ${AIRFLOW_SCHEDULER_MEM_LIMIT:-512m}
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
       interval: 30s
@@ -130,6 +147,10 @@ services:
     <<: *airflow-common
     container_name: airflow_dag_processor
     command: dag-processor
+    mem_limit: ${AIRFLOW_DAG_PROCESSOR_MEM_LIMIT:-384m}
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "1"
     healthcheck:
       test:
         [
@@ -150,6 +171,7 @@ services:
     <<: *airflow-common
     container_name: airflow_triggerer
     command: triggerer
+    mem_limit: ${AIRFLOW_TRIGGERER_MEM_LIMIT:-256m}
     healthcheck:
       test:
         [
@@ -169,14 +191,15 @@ services:
   airflow-worker:
     <<: *airflow-common
     container_name: airflow_worker
+    mem_limit: ${AIRFLOW_WORKER_MEM_LIMIT:-640m}
     command:
       [
         "celery",
         "worker",
         "-q",
-        "default,ingestion,silver",
+        "default,ingestion",
         "--concurrency",
-        "${AIRFLOW_WORKER_CONCURRENCY}",
+        "${AIRFLOW_WORKER_CONCURRENCY:-2}",
       ]
     healthcheck:
       test:
@@ -199,12 +222,12 @@ services:
       minio:
         condition: service_started
 
-  airflow-gold-worker:
+  airflow-spark-worker:
     <<: *airflow-common
-    container_name: airflow_gold_worker
-    command: ["celery", "worker", "-q", "gold", "--concurrency", "1"]
-    mem_limit: ${GOLD_MEM_LIMIT:-4g}
-    memswap_limit: ${GOLD_MEM_LIMIT:-4g}
+    container_name: airflow_spark_worker
+    command: ["celery", "worker", "-q", "silver,gold", "--concurrency", "1"]
+    mem_limit: ${SPARK_WORKER_MEM_LIMIT:-2560m}
+    memswap_limit: ${SPARK_WORKER_MEM_LIMIT:-2560m}
     healthcheck:
       test:
         - "CMD-SHELL"
@@ -220,6 +243,8 @@ services:
     depends_on:
       <<: *airflow-common-depends-on
       airflow-init:
+        condition: service_completed_successfully
+      kafka-init:
         condition: service_completed_successfully
       minio:
         condition: service_started

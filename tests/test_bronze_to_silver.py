@@ -258,6 +258,7 @@ class TestPhase2BronzeToSilverAcceptance(unittest.TestCase):
             demo_silver_base_path=str(base / "silver_demo"),
             lock_file_path=base / ".lock",
             future_event_threshold_seconds=300,
+            engine="legacy",
         )
         return BronzeToSilverJob(config=cfg, storage=storage)
 
@@ -679,6 +680,7 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
             quality_base_path=str(root / "delta" / "quality"),
             demo_silver_base_path=str(root / "delta" / "silver_demo"),
             lock_file_path=root / "delta" / ".silver_job.lock",
+            engine="legacy",
         )
         job = BronzeToSilverJob(config=cfg, storage=storage)
         rep = job.run()
@@ -767,6 +769,7 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
                 demo_silver_base_path=str(root / "delta" / "silver_demo"),
                 lock_file_path=root / "delta" / ".silver_job.lock",
                 push_to_minio=True,
+                engine="legacy",
             )
             report = BronzeToSilverJob(config=cfg, storage=storage).run()
             self.assertEqual(report.status, "succeeded")
@@ -816,6 +819,14 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
         self.assertEqual(args_push.command, "push-minio")
         self.assertTrue(args_push.force)
 
+        args_spark = parser.parse_args(["run", "--engine", "spark", "--parse-chunk-rows", "2500"])
+        with patch("batch.common.config.load_env"), patch.dict(os.environ, cleaned_env, clear=True):
+            spark_cfg = BatchSilverConfig.from_env_and_args(args_spark)
+        self.assertEqual(spark_cfg.engine, "spark")
+        self.assertEqual(spark_cfg.parse_chunk_rows, 2500)
+        self.assertEqual(default_cfg.engine, "spark")
+        self.assertEqual(default_cfg.parse_chunk_rows, 5000)
+
 
 class TestSilverVacuum(unittest.TestCase):
     def test_vacuum_removes_unreferenced_files_older_than_24h_and_keeps_recent_and_active(self) -> None:
@@ -837,6 +848,7 @@ class TestSilverVacuum(unittest.TestCase):
                 quality_base_path=str(root / "delta" / "quality"),
                 demo_silver_base_path=str(root / "delta" / "silver_demo"),
                 lock_file_path=root / "delta" / ".silver_job.lock",
+                engine="legacy",
             )
             report = BronzeToSilverJob(config=cfg, storage=storage).run()
             self.assertEqual(report.status, "succeeded")

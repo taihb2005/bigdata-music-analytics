@@ -37,7 +37,7 @@ services:
         condition: service_completed_successfully
         required: false
     restart: unless-stopped
-    mem_limit: 256m
+    mem_limit: ${API_MEM_LIMIT:-256m}
     networks:
       - music-net
 
@@ -56,5 +56,6 @@ services:
     depends_on:
       - api
     restart: unless-stopped
+    mem_limit: ${DASHBOARD_MEM_LIMIT:-384m}
     networks:
       - music-net

@@ -468,6 +468,12 @@ class BatchSilverConfig:
     partition_fact_by_date: bool = False
     lock_file_path: Path = field(default_factory=lambda: Path("data/delta/.silver_job.lock"))
 
+    # Execution & Spark memory-bounded settings
+    engine: str = "spark"
+    parse_chunk_rows: int = 5000
+    spark_shuffle_partitions: int = 4
+    spark_driver_memory: str | None = None
+
     # Đồng bộ Delta local lên MinIO S3
     push_to_minio: bool = False
     minio_silver_bucket: str = "silver"
@@ -498,6 +504,10 @@ class BatchSilverConfig:
         push_force: bool = False,
         reprocess_all: bool = False,
         vacuum_retention_hours: int = 24,
+        engine: str = "spark",
+        parse_chunk_rows: int = 5000,
+        spark_shuffle_partitions: int = 4,
+        spark_driver_memory: str | None = None,
         *,
         minio_endpoint: str | None = None,
         minio_access_key: str | None = None,
@@ -523,6 +533,15 @@ class BatchSilverConfig:
         self.push_force = push_force
         self.reprocess_all = reprocess_all
         self.vacuum_retention_hours = max(0, int(vacuum_retention_hours))
+
+        norm_engine = str(engine or "spark").strip().lower()
+        if norm_engine not in ("spark", "legacy"):
+            raise ValueError(f"SILVER_ENGINE must be 'spark' or 'legacy', got {engine!r}")
+        self.engine = norm_engine
+        self.parse_chunk_rows = max(100, int(parse_chunk_rows))
+        self.spark_shuffle_partitions = max(1, int(spark_shuffle_partitions))
+        clean_drv = str(spark_driver_memory).strip() if spark_driver_memory is not None else ""
+        self.spark_driver_memory = clean_drv or None
 
         if minio_endpoint is not None:
             ep, sec = sanitize_minio_endpoint(minio_endpoint, minio_secure)
@@ -609,6 +628,10 @@ class BatchSilverConfig:
             push_force=_env_bool("SILVER_PUSH_FORCE", False),
             reprocess_all=_env_bool("SILVER_REPROCESS_ALL", False),
             vacuum_retention_hours=int(os.getenv("SILVER_VACUUM_RETENTION_HOURS", "24")),
+            engine=(os.getenv("SILVER_ENGINE") or "spark").strip().lower(),
+            parse_chunk_rows=int(os.getenv("SILVER_PARSE_CHUNK_ROWS", "5000")),
+            spark_shuffle_partitions=int(os.getenv("SILVER_SPARK_SHUFFLE_PARTITIONS", "4")),
+            spark_driver_memory=os.getenv("SILVER_SPARK_DRIVER_MEMORY") or None,
         )
         cfg.storage.apply_args(args, bucket_arg="bronze_bucket", prefix_arg="bronze_prefix")
         _apply_cli_overrides(
@@ -625,6 +648,15 @@ class BatchSilverConfig:
                 "minio_demo_silver_bucket": ("minio_demo_silver_bucket", None),
                 "minio_silver_prefix": ("minio_silver_prefix", lambda val: str(val).strip("/")),
                 "retention_hours": ("vacuum_retention_hours", lambda val: max(0, int(val))),
+                "engine": (
+                    "engine",
+                    lambda val: (
+                        str(val).strip().lower()
+                        if str(val).strip().lower() in ("spark", "legacy")
+                        else (_ for _ in ()).throw(ValueError(f"Unsupported engine: {val!r}"))
+                    ),
+                ),
+                "parse_chunk_rows": ("parse_chunk_rows", lambda val: max(100, int(val))),
             },
         )
         if args is not None:
@@ -640,29 +672,33 @@ class BatchSilverConfig:
 
 
 # ==============================================================================
-# 6. Batch Gold Spark ALS & Delta Lake Configuration
+# 6. Batch Spark (Silver & Gold) & Delta Lake Configuration (<= 2.5GB Worker)
 # ==============================================================================
-GOLD_CONTAINER_MEMORY_LIMIT = "4g"
+BATCH_SPARK_CONTAINER_MEMORY_LIMIT = "2560m"
+GOLD_CONTAINER_MEMORY_LIMIT = BATCH_SPARK_CONTAINER_MEMORY_LIMIT
 SPARK_MASTER_DEFAULT = "local[2]"
-SPARK_DRIVER_MEMORY = "2200m"
-SPARK_DRIVER_MAX_RESULT_SIZE = "256m"
+SPARK_DRIVER_MEMORY = "1024m"
+SPARK_DRIVER_MAX_RESULT_SIZE = "128m"
 SPARK_JVM_EXTRA_OPTIONS = (
     "-XX:+UseG1GC "
     "-XX:MaxGCPauseMillis=200 "
-    "-XX:MaxDirectMemorySize=384m "
-    "-XX:MaxMetaspaceSize=256m "
-    "-XX:ReservedCodeCacheSize=128m"
+    "-XX:InitiatingHeapOccupancyPercent=35 "
+    "-XX:MaxDirectMemorySize=160m "
+    "-XX:MaxMetaspaceSize=192m "
+    "-XX:ReservedCodeCacheSize=64m"
 )
-SPARK_MEMORY_FRACTION = 0.60
-SPARK_MEMORY_STORAGE_FRACTION = 0.30
+SPARK_MEMORY_FRACTION = 0.55
+SPARK_MEMORY_STORAGE_FRACTION = 0.20
+SPARK_SILVER_SHUFFLE_PARTITIONS = 4
 SPARK_ANALYTICS_SHUFFLE_PARTITIONS = 4
-SPARK_ALS_SHUFFLE_PARTITIONS = 8
+SPARK_ALS_SHUFFLE_PARTITIONS = 6
+SPARK_MAX_PARTITION_BYTES = "16777216"
 SPARK_BROADCAST_THRESHOLD = "2m"
 SPARK_DELTA_SNAPSHOT_PARTITIONS = 4
 
-S3A_CONNECTION_MAX = 32
-S3A_THREADS_MAX = 16
-S3A_READAHEAD_RANGE = "2M"
+S3A_CONNECTION_MAX = 16
+S3A_THREADS_MAX = 8
+S3A_READAHEAD_RANGE = "1M"
 S3A_FAST_UPLOAD_BUFFER = "disk"
 
 ALS_PIPELINE_VERSION = 1

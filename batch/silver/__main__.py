@@ -99,6 +99,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Chỉ liệt kê các file sẽ bị xóa khi chạy vacuum, không xóa thật",
     )
+    parser.add_argument(
+        "--engine",
+        choices=["spark", "legacy"],
+        default=None,
+        help="Động cơ thực thi tầng Silver: 'spark' (mặc định, giới hạn RAM nội bộ) hoặc 'legacy' (delta-rs)",
+    )
+    parser.add_argument(
+        "--parse-chunk-rows",
+        type=int,
+        default=None,
+        help="Số dòng tối đa mỗi chunk Parquet tạm khi staging cho Spark (mặc định: 5000)",
+    )
     return parser
 
 
@@ -114,15 +126,31 @@ def main() -> None:
         config.demo_silver_base_path = args.demo_silver_path
 
     if args.command == "inspect":
-        manager = DeltaLakeManager(config)
-        summary = {}
-        for tname in ALL_TABLE_SPECS:
-            rows = manager.read_rows(tname)
-            summary[tname] = {
-                "version": manager.table_version(tname),
-                "row_count": len(rows),
-                "sample": rows[: max(0, args.sample)],
-            }
+        if config.engine == "spark":
+            from batch.silver.spark_delta_writer import SparkDeltaLakeManager
+
+            manager = SparkDeltaLakeManager(config)
+            try:
+                summary = {}
+                for tname in ALL_TABLE_SPECS:
+                    rows = manager.read_rows(tname)
+                    summary[tname] = {
+                        "version": manager.table_version(tname),
+                        "row_count": len(rows),
+                        "sample": rows[: max(0, args.sample)],
+                    }
+            finally:
+                manager.close()
+        else:
+            manager = DeltaLakeManager(config)
+            summary = {}
+            for tname in ALL_TABLE_SPECS:
+                rows = manager.read_rows(tname)
+                summary[tname] = {
+                    "version": manager.table_version(tname),
+                    "row_count": len(rows),
+                    "sample": rows[: max(0, args.sample)],
+                }
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
         return
 
@@ -141,11 +169,24 @@ def main() -> None:
     if args.command == "vacuum":
         config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(str(config.lock_file_path), timeout=60):
-            vacuum_report = DeltaLakeManager(config).vacuum_silver_tables(
-                retention_hours=config.vacuum_retention_hours,
-                dry_run=bool(args.dry_run),
-                include_quality=config.push_include_quality
-            )
+            if config.engine == "spark":
+                from batch.silver.spark_delta_writer import SparkDeltaLakeManager
+
+                manager = SparkDeltaLakeManager(config)
+                try:
+                    vacuum_report = manager.vacuum_silver_tables(
+                        retention_hours=config.vacuum_retention_hours,
+                        dry_run=bool(args.dry_run),
+                        include_quality=config.push_include_quality,
+                    )
+                finally:
+                    manager.close()
+            else:
+                vacuum_report = DeltaLakeManager(config).vacuum_silver_tables(
+                    retention_hours=config.vacuum_retention_hours,
+                    dry_run=bool(args.dry_run),
+                    include_quality=config.push_include_quality,
+                )
         print(json.dumps(vacuum_report, ensure_ascii=False, indent=2), flush=True)
         return
 
