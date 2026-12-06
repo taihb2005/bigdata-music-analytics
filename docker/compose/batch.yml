@@ -158,6 +158,41 @@ services:
     networks:
       - music-net
 
+  embedding-ollama:
+    profiles: ["batch", "all"]
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama
+    networks:
+      - music-net
+
+  celery-embedding-worker:
+    profiles: ["batch", "all"]
+    image: music-batch:local
+    build:
+      context: .
+      dockerfile: docker/batch.Dockerfile
+    restart: unless-stopped
+    command: ["celery", "-A", "batch.scheduler.celery_app:app", "worker", "-Q", "track_embeddings", "--concurrency=1", "--loglevel=INFO", "-n", "embeddings@%h"]
+    env_file:
+      - .env
+    environment:
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/1
+      MINIO_ENDPOINT: minio:9000
+      EMBEDDING_OLLAMA_URL: ${EMBEDDING_OLLAMA_URL:-http://embedding-ollama:11434}
+    volumes:
+      - ./data/delta:/app/data/delta:ro
+      - ./data/embeddings:/app/data/embeddings
+    depends_on:
+      redis:
+        condition: service_healthy
+      embedding-ollama:
+        condition: service_started
+    networks:
+      - music-net
+
   celery-beat:
     profiles: ["batch", "all"]
     image: music-batch:local

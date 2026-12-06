@@ -20,6 +20,14 @@ from .celery_app import app
 logger = logging.getLogger("batch.scheduler.tasks")
 
 
+@app.task(name="batch.embeddings.sync", autoretry_for=(OSError,), retry_backoff=True,
+          retry_kwargs={"max_retries": 3}, acks_late=True, reject_on_worker_lost=True)
+def sync_track_embeddings():
+    from batch.embeddings import run_from_env
+
+    return run_from_env()
+
+
 def _default_batch_workers() -> int:
     raw = os.getenv("BATCH_PRODUCER_WORKERS") or os.getenv("CELERY_WORKER_CONCURRENCY") or "4"
     try:

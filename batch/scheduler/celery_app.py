@@ -29,6 +29,7 @@ def _build_redis_url(env_var: str, default_db: int) -> str:
 
 INGESTION_QUEUE = "lastfm_ingestion"
 SILVER_QUEUE = "silver_cleaning"
+EMBEDDING_QUEUE = "track_embeddings"
 
 app = Celery(
     "batch_scheduler",
@@ -48,6 +49,7 @@ app.conf.update(
         "batch.bronze.producer.*": {"queue": INGESTION_QUEUE},
         "batch.silver.run_hourly_cleaning": {"queue": SILVER_QUEUE},
         "batch.recommendation.train_models": {"queue": SILVER_QUEUE},
+        "batch.embeddings.sync": {"queue": EMBEDDING_QUEUE},
     },
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
@@ -75,6 +77,11 @@ app.conf.update(
             "task": "batch.recommendation.train_models",
             "schedule": crontab(hour=2, minute=0),
             "options": {"queue": SILVER_QUEUE},
+        },
+        "hourly-track-embeddings": {
+            "task": "batch.embeddings.sync",
+            "schedule": crontab(minute=45),
+            "options": {"queue": EMBEDDING_QUEUE, "expires": 3600},
         },
     },
 )

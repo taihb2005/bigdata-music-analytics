@@ -64,10 +64,21 @@ docker compose --profile stream logs -f spark-speed-layer speed-api
 Đọc Kafka chung của nhóm qua Tailscale (`SPEED_KAFKA_BOOTSTRAP`, `SPEED_CHECKPOINT`): xem `docs/speed-layer.md`.
 
 ### C. Chỉ bật luồng Batch (Ingestion → Bronze → Silver → Gold + Serving)
-Khởi động `kafka`, `minio`, `redis`, `kafka-init`, `batch-consumer`, `celery-worker`, `celery-silver-worker`, `celery-beat`, `gold-worker`, `api`, `dashboard`:
+Profile này khởi động các dịch vụ batch, bao gồm Celery Beat, worker embedding và Ollama.
 ```powershell
 docker compose --profile batch up -d --build
 ```
+
+Ở phút 45 mỗi giờ, Beat gửi `batch.embeddings.sync` cho `celery-embedding-worker`. Worker đọc
+`dim_track` và `dim_artist` tại `SILVER_BASE_PATH`, lấy tên gốc và tối đa 5 tag của bài (dùng tag
+của nghệ sĩ khi bài thiếu tag). Lần đầu có dữ liệu, Ollama tự tải `nomic-embed-text:v1.5`.
+Các lần sau chỉ gửi lại bài có nội dung đầu vào thay đổi hoặc chưa có trong đầu ra.
+
+Vector 768 chiều được lưu trên máy host ở `data/embeddings/nomic_v15/part-*.parquet`.
+Mỗi dòng gồm `track_id`, `model`, `input_hash` (SHA-256 của văn bản UTF-8 gửi Ollama) và
+`embedding`. Cache notebook cũ chỉ có ID và vector, có thể đã dùng thêm mô tả bài hát.
+Lần chạy đầu của worker tạo bộ vector từ nội dung Silver hiện tại. Theo dõi tiến độ bằng
+`docker compose --profile batch logs -f celery-embedding-worker`.
 
 ### D. Bật toàn bộ hệ thống Lambda (Batch + Stream + Gold + Serving)
 ```powershell
