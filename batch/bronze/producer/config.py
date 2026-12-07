@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from batch.common.config import (
-    DEFAULT_USERS_FILE,
     BatchProducerConfig,
     ProducerSettings,
     Settings,
@@ -12,7 +11,6 @@ from batch.common.config import (
 
 __all__ = [
     "BatchProducerConfig",
-    "DEFAULT_USERS_FILE",
     "ProducerSettings",
     "Settings",
     "load_env",

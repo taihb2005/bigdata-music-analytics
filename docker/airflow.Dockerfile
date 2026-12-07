@@ -13,8 +13,8 @@ RUN apt-get update \
 COPY requirements/common.txt requirements/batch.txt requirements/gold.txt requirements/spark.txt /tmp/requirements/
 COPY scripts/install_batch_spark_jars.py /tmp/install_batch_spark_jars.py
 
-RUN mkdir -p /opt/airflow/app /app/output /app/data/delta \
-    && chown -R airflow:0 /opt/airflow/app /app/output /app/data/delta
+RUN mkdir -p /opt/airflow/app /opt/airflow/data/producer /opt/airflow/data/delta \
+    && chown -R airflow:0 /opt/airflow/app /opt/airflow/data/producer /opt/airflow/data/delta
 
 USER airflow
 
@@ -34,5 +34,4 @@ ENV PYTHONPATH=/opt/airflow/app \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYSPARK_PYTHON=python \
-    PRODUCER_OUTPUT_DIR=/app/output \
     BATCH_SPARK_BUNDLED_JARS=1

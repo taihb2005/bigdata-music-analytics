@@ -11,9 +11,7 @@ from pyspark.sql import DataFrame
 
 from batch.common.config import (
     ALS_PIPELINE_VERSION,
-    DEFAULT_ALS_PREFIX,
     DEFAULT_LEGACY_KNN_PREFIX,
-    SPARK_ALS_SHUFFLE_PARTITIONS,
     AlsConfig,
 )
 from .catalog import Settings
@@ -102,12 +100,7 @@ def _read_existing_als_marker(spark, delta_uri: str) -> dict[str, object] | None
 
 def resolve_als_delta_path(settings: Settings) -> str:
     """Xác định đường dẫn Delta Lake đích cho bảng gợi ý ALS trên MinIO."""
-    import os
-
-    override = (os.getenv("GOLD_ALS_DELTA_PATH") or "").strip()
-    if override:
-        return spark_uri(override)
-    prefix = (os.getenv("MINIO_GOLD_ALS_PREFIX") or DEFAULT_ALS_PREFIX).strip("/")
+    prefix = settings.prefix.strip("/")
     return f"s3a://{settings.bucket}/{prefix}" if prefix else f"s3a://{settings.bucket}"
 
 
@@ -170,9 +163,6 @@ def refresh_als_recommendations(
     run_id = now_utc.strftime("%Y%m%dT%H%M%S%fZ") + "_" + uuid4().hex[:8]
     run_date = now_utc7.strftime("%Y-%m-%d")
     generated_at_utc = now_utc.isoformat().replace("+00:00", "Z")
-
-    prev_shuffle = spark.conf.get("spark.sql.shuffle.partitions", None)
-    spark.conf.set("spark.sql.shuffle.partitions", str(SPARK_ALS_SHUFFLE_PARTITIONS))
 
     cached: list[DataFrame] = []
     if delta_target_uri.startswith("s3a://"):
@@ -268,5 +258,3 @@ def refresh_als_recommendations(
         }
     finally:
         _unpersist_all(cached)
-        if prev_shuffle is not None:
-            spark.conf.set("spark.sql.shuffle.partitions", prev_shuffle)

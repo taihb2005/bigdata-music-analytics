@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from batch.common.config import (
-    DEFAULT_USERS_FILE,
     PROJECT_ROOT,
+    AlsConfig,
     BatchConsumerConfig,
     BatchProducerConfig,
     BatchSilverConfig,
+    BatchSparkConfig,
     MinioConfig,
     ProducerSettings,
     Settings,
@@ -27,10 +28,11 @@ from common.ids import (
 )
 
 __all__ = [
+    "AlsConfig",
     "BatchConsumerConfig",
     "BatchProducerConfig",
     "BatchSilverConfig",
-    "DEFAULT_USERS_FILE",
+    "BatchSparkConfig",
     "FACT_LISTEN_FIELDS",
     "MinioConfig",
     "PROJECT_ROOT",

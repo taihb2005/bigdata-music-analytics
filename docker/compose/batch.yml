@@ -10,17 +10,13 @@ services:
       context: .
       dockerfile: docker/batch.Dockerfile
     container_name: batch_kafka_init
+    env_file:
+      - .env
     command: ["python", "-m", "batch.bronze.producer", "init-topics"]
-    environment:
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9094
-      KAFKA_TOPIC: ${KAFKA_TOPIC:-events.bronze.lastfm}
-      KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-events.bronze.dead-letter}
-      KAFKA_DEMO_TOPIC: ${KAFKA_DEMO_TOPIC:-events.demo.lastfm}
     depends_on:
       kafka:
         condition: service_healthy
     restart: "no"
-    mem_limit: 256m
     networks:
       - music-net
 
@@ -32,32 +28,9 @@ services:
       dockerfile: docker/batch.Dockerfile
     container_name: batch_consumer
     restart: unless-stopped
-    mem_limit: 512m
-    command:
-      - python
-      - -m
-      - batch.bronze.consumer
-      - --bootstrap-servers
-      - kafka:9094
-      - --topic
-      - ${KAFKA_TOPIC:-events.bronze.lastfm}
-      - --dlq-topic
-      - ${KAFKA_DLQ_TOPIC:-events.bronze.dead-letter}
-      - --group-id
-      - ${KAFKA_GROUP_ID:-batch-bronze-consumer}
-      - --minio-endpoint
-      - minio:9000
-      - --bucket
-      - ${MINIO_BUCKET:-bronze}
-      - --prefix
-      - ${MINIO_PREFIX:-events}
-      - --flush-interval
-      - ${BATCH_FLUSH_INTERVAL_SECONDS:-3600}
     env_file:
       - .env
-    environment:
-      MINIO_ENDPOINT: minio:9000
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9094
+    command: ["python", "-m", "batch.bronze.consumer"]
     depends_on:
       kafka:
         condition: service_healthy
@@ -71,18 +44,13 @@ services:
   app:
     profiles: ["tools"]
     image: music-batch:local
-    mem_limit: 512m
     build:
       context: .
       dockerfile: docker/batch.Dockerfile
     env_file:
       - .env
-    environment:
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9094
-      MINIO_ENDPOINT: minio:9000
-      PRODUCER_OUTPUT_DIR: /app/output
     volumes:
-      - ./data/producer:/app/output
+      - ./data/producer:/app/data/producer
       - ./data/delta:/app/data/delta
       - ./dataset/users:/app/dataset/users:ro
     networks:

@@ -1,4 +1,4 @@
-"""Unit tests cho ngân sách bộ nhớ toàn pipeline (12GB Linux) và trình staging streaming của Silver."""
+"""Unit tests cho chính sách cấu hình .env nghiêm ngặt (không fallback), giới hạn RAM chỉ cho Spark và streaming staging của Silver."""
 from __future__ import annotations
 
 import gzip
@@ -11,13 +11,18 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from batch import airflow_tasks
 from batch.common.config import (
-    BATCH_SPARK_CONTAINER_MEMORY_LIMIT,
-    SPARK_DRIVER_MEMORY,
-    SPARK_MEMORY_FRACTION,
-    SPARK_MEMORY_STORAGE_FRACTION,
+    AlsConfig,
+    BatchConsumerConfig,
+    BatchProducerConfig,
+    BatchSilverConfig,
+    BatchSparkConfig,
+    MinioConfig,
 )
 from batch.datalake.storage import MockStorageClient
+from batch.gold.catalog import Settings as GoldSettings
+from batch.gold.spark import engine as gold_engine
 from batch.silver.file_selector import (
     CorruptedInputFileError,
     InputFileSpec,
@@ -27,24 +32,30 @@ from batch.silver.file_selector import (
 from batch.silver.spark_staging import stage_input_files_to_parquet
 from tests.test_bronze_to_silver import compress_jsonl, make_sample_event
 
-COMPOSE_DIR = Path(__file__).resolve().parents[1] / "docker" / "compose"
-_VAR_DEFAULT_RE = re.compile(r"\$\{([A-Za-z0-9_]+):-([^}]+)\}")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+COMPOSE_DIR = PROJECT_ROOT / "docker" / "compose"
+_FALLBACK_PLACEHOLDER_RE = re.compile(r"\$\{[A-Za-z0-9_]+:-[^}]*\}")
 
 
-def _resolve_compose_default(raw: str) -> str:
-    val = raw.strip().strip('"').strip("'")
-    return _VAR_DEFAULT_RE.sub(lambda m: m.group(2), val)
+def _parse_env_keys(path: Path) -> list[str]:
+    keys: list[str] = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        keys.append(line.split("=", 1)[0].strip())
+    return keys
 
 
-def _parse_mem_mb(raw: str) -> float:
-    text = _resolve_compose_default(raw).strip().lower()
-    if text.endswith("g"):
-        return float(text[:-1]) * 1024.0
-    if text.endswith("m"):
-        return float(text[:-1])
-    if text.endswith("k"):
-        return float(text[:-1]) / 1024.0
-    return float(text) / (1024.0 * 1024.0)
+def _parse_env_dict(path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        result[key.strip()] = val.strip()
+    return result
 
 
 def _extract_services_from_compose_text(text: str) -> dict[str, dict[str, object]]:
@@ -52,7 +63,6 @@ def _extract_services_from_compose_text(text: str) -> dict[str, dict[str, object
     anchors: dict[str, dict[str, object]] = {}
     services: dict[str, dict[str, object]] = {}
     section: str | None = None
-    current_name: str | None = None
     current_target: dict[str, object] | None = None
     in_profiles = False
     in_command = False
@@ -74,7 +84,6 @@ def _extract_services_from_compose_text(text: str) -> dict[str, dict[str, object
         if indent == 0:
             _flush_command()
             in_profiles = False
-            current_name = None
             current_target = None
             if stripped == "services:":
                 section = "services"
@@ -82,7 +91,7 @@ def _extract_services_from_compose_text(text: str) -> dict[str, dict[str, object
                 section = "anchor"
                 anchor_part = stripped.split(":", 1)[1].strip()
                 anchor_name = anchor_part.removeprefix("&").strip() if anchor_part.startswith("&") else stripped.split(":", 1)[0].strip()
-                current_target = {"profiles": [], "mem_limit": None, "command": ""}
+                current_target = {"profiles": [], "mem_limit": None, "memswap_limit": None, "command": ""}
                 anchors[anchor_name] = current_target
             else:
                 section = None
@@ -91,9 +100,9 @@ def _extract_services_from_compose_text(text: str) -> dict[str, dict[str, object
         if section == "services" and indent == 2 and stripped.endswith(":"):
             _flush_command()
             in_profiles = False
-            current_name = stripped[:-1].strip()
-            current_target = {"profiles": [], "mem_limit": None, "command": ""}
-            services[current_name] = current_target
+            service_name = stripped[:-1].strip()
+            current_target = {"profiles": [], "mem_limit": None, "memswap_limit": None, "command": ""}
+            services[service_name] = current_target
             continue
 
         if current_target is None:
@@ -113,8 +122,12 @@ def _extract_services_from_compose_text(text: str) -> dict[str, dict[str, object
                         current_target["profiles"] = list(base["profiles"])  # type: ignore[arg-type]
                     if base.get("mem_limit") and not current_target.get("mem_limit"):
                         current_target["mem_limit"] = base["mem_limit"]
+                    if base.get("memswap_limit") and not current_target.get("memswap_limit"):
+                        current_target["memswap_limit"] = base["memswap_limit"]
             elif stripped.startswith("mem_limit:"):
                 current_target["mem_limit"] = stripped.split(":", 1)[1].strip()
+            elif stripped.startswith("memswap_limit:"):
+                current_target["memswap_limit"] = stripped.split(":", 1)[1].strip()
             elif stripped.startswith("profiles:"):
                 rest = stripped.split(":", 1)[1].strip()
                 if rest.startswith("[") and rest.endswith("]"):
@@ -133,9 +146,9 @@ def _extract_services_from_compose_text(text: str) -> dict[str, dict[str, object
                             parts = json.loads(rest)
                         except json.JSONDecodeError:
                             parts = [p.strip().strip('"').strip("'") for p in rest[1:-1].split(",") if p.strip()]
-                        current_target["command"] = " ".join(_resolve_compose_default(str(p)) for p in parts)
+                        current_target["command"] = " ".join(str(p) for p in parts)
                     else:
-                        current_target["command"] = _resolve_compose_default(rest)
+                        current_target["command"] = rest
                 else:
                     in_command = True
         elif indent >= list_indent:
@@ -146,58 +159,136 @@ def _extract_services_from_compose_text(text: str) -> dict[str, dict[str, object
                 profiles.append(item)
             elif in_command and stripped.startswith("-"):
                 tok = stripped[1:].strip().strip('"').strip("'")
-                command_tokens.append(_resolve_compose_default(tok))
+                command_tokens.append(tok)
 
     _flush_command()
     return services
 
 
-class TestPipelineMemoryBudget12GB(unittest.TestCase):
-    def test_all_profile_services_have_mem_limits_and_fit_within_12gb_linux(self) -> None:
+class TestConfigAndMemoryPolicy(unittest.TestCase):
+    def test_only_spark_containers_limit_ram_in_airflow_and_batch_compose(self) -> None:
         all_services: dict[str, dict[str, object]] = {}
         for yml_path in sorted(COMPOSE_DIR.glob("*.yml")):
             parsed = _extract_services_from_compose_text(yml_path.read_text(encoding="utf-8"))
             all_services.update(parsed)
 
-        # Các dịch vụ thường trực khi chạy `--profile all` (bỏ qua one-shot init jobs restart="no")
-        one_shot = {"kafka-init", "airflow-init", "stream-init"}
-        always_on_all = {
-            name: meta
-            for name, meta in all_services.items()
-            if "all" in meta["profiles"] and name not in one_shot
-        }
+        non_spark_airflow_and_batch = (
+            "airflow-postgres",
+            "airflow-init",
+            "airflow-apiserver",
+            "airflow-scheduler",
+            "airflow-dag-processor",
+            "airflow-triggerer",
+            "airflow-worker",
+            "kafka-init",
+            "batch-consumer",
+            "app",
+        )
+        for name in non_spark_airflow_and_batch:
+            self.assertIn(name, all_services)
+            self.assertIsNone(
+                all_services[name]["mem_limit"],
+                f"Non-Spark service '{name}' must not declare mem_limit",
+            )
+            self.assertIsNone(
+                all_services[name]["memswap_limit"],
+                f"Non-Spark service '{name}' must not declare memswap_limit",
+            )
 
-        self.assertGreaterEqual(len(always_on_all), 14)
-        total_mb = 0.0
-        for name, meta in always_on_all.items():
-            mem_raw = meta["mem_limit"]
-            self.assertIsNotNone(mem_raw, f"Service '{name}' in --profile all must declare mem_limit")
-            total_mb += _parse_mem_mb(str(mem_raw))
+        # Chỉ các container chạy Spark mới cấu hình giới hạn RAM từ .env (không fallback)
+        for spark_service in ("airflow-spark-worker", "spark-speed-layer"):
+            self.assertIn(spark_service, all_services)
+            mem_raw = str(all_services[spark_service]["mem_limit"] or "")
+            swap_raw = str(all_services[spark_service]["memswap_limit"] or "")
+            self.assertTrue(mem_raw.startswith("${") and ":?" in mem_raw, f"{spark_service} mem_limit={mem_raw!r}")
+            self.assertTrue(swap_raw.startswith("${") and ":?" in swap_raw, f"{spark_service} memswap_limit={swap_raw!r}")
+            self.assertNotIn(":-", mem_raw)
+            self.assertNotIn(":-", swap_raw)
 
-        # Tổng trần cứng toàn bộ --profile all phải <= 11 GB (11264 MB) để chạy an toàn trên Linux server 12GB
-        self.assertLessEqual(total_mb, 11264.0, f"Total --profile all mem_limit too high: {total_mb} MB")
-
-        # Worker Spark gộp silver,gold với concurrency=1; airflow-worker chỉ chạy default,ingestion
-        self.assertIn("airflow-spark-worker", always_on_all)
-        self.assertNotIn("airflow-gold-worker", all_services)
-        spark_cmd = str(always_on_all["airflow-spark-worker"]["command"])
+        spark_cmd = str(all_services["airflow-spark-worker"]["command"])
         self.assertIn("silver,gold", spark_cmd)
-        self.assertIn("--concurrency 1", spark_cmd)
+        self.assertIn("${SPARK_WORKER_CONCURRENCY:?", spark_cmd)
 
-        ing_cmd = str(always_on_all["airflow-worker"]["command"])
-        self.assertNotIn("silver", ing_cmd)
+    def test_no_fallback_placeholders_in_batch_airflow_or_spark_compose(self) -> None:
+        for fname in ("scheduler.yml", "batch.yml"):
+            text = (COMPOSE_DIR / fname).read_text(encoding="utf-8")
+            matches = _FALLBACK_PLACEHOLDER_RE.findall(text)
+            self.assertEqual(matches, [], f"{fname} contains disallowed fallback placeholders: {matches}")
 
-        # Speed layer không được dùng local[*]
-        speed_cmd = str(always_on_all["spark-speed-layer"]["command"])
-        self.assertNotIn("local[*]", speed_cmd)
-        self.assertIn("local[2]", speed_cmd)
-        self.assertIn("--driver-memory 768m", speed_cmd)
+        stream_text = (COMPOSE_DIR / "stream.yml").read_text(encoding="utf-8")
+        for line in stream_text.splitlines():
+            if "STREAM_SPARK_" in line or "STREAM_MAX_OFFSETS_PER_TRIGGER" in line:
+                self.assertNotIn(":-", line, f"stream.yml Spark setting must not have fallback: {line}")
 
-    def test_spark_internal_memory_defaults_are_bounded_to_2560m_worker(self) -> None:
-        self.assertEqual(BATCH_SPARK_CONTAINER_MEMORY_LIMIT, "2560m")
-        self.assertEqual(SPARK_DRIVER_MEMORY, "1024m")
-        self.assertLessEqual(SPARK_MEMORY_FRACTION, 0.60)
-        self.assertLessEqual(SPARK_MEMORY_STORAGE_FRACTION, 0.30)
+        serving_text = (COMPOSE_DIR / "serving.yml").read_text(encoding="utf-8")
+        self.assertNotIn("GOLD_MINIO_ENDPOINT", serving_text)
+
+    def test_env_and_env_example_are_consistent_clean_and_default_push_minio(self) -> None:
+        example_path = PROJECT_ROOT / ".env.example"
+        example_keys = _parse_env_keys(example_path)
+        self.assertEqual(len(example_keys), len(set(example_keys)), ".env.example has duplicate keys")
+
+        forbidden_keys = {
+            "AIRFLOW_POSTGRES_MEM_LIMIT",
+            "AIRFLOW_APISERVER_MEM_LIMIT",
+            "AIRFLOW_SCHEDULER_MEM_LIMIT",
+            "AIRFLOW_DAG_PROCESSOR_MEM_LIMIT",
+            "AIRFLOW_TRIGGERER_MEM_LIMIT",
+            "AIRFLOW_WORKER_MEM_LIMIT",
+            "AIRFLOW_JWT_ALGORITHM",
+            "AIRFLOW_JWT_EXPIRATION_TIME",
+            "AIRFLOW_JWT_ISSUER",
+            "MINIO_DEFAULT_BUCKET",
+            "MINIO_HOST_VOLUME",
+            "DLQ_TOPIC",
+            "SILVER_ENGINE",
+            "SILVER_SPARK_SHUFFLE_PARTITIONS",
+            "SILVER_SPARK_DRIVER_MEMORY",
+            "GOLD_MINIO_ENDPOINT",
+            "ANALYSIS_MINIO_ENDPOINT",
+            "GOLD_ALS_DELTA_PATH",
+            "GOLD_INTERVAL_SECONDS",
+            "GOLD_ALS_SCHEDULE_MODE",
+            "GOLD_ALS_DAILY_TIME_UTC7",
+        }
+        self.assertEqual(set(example_keys) & forbidden_keys, set())
+
+        example_map = _parse_env_dict(example_path)
+        self.assertEqual(example_map["SILVER_PUSH_MINIO"], "true")
+        self.assertEqual(example_map["GOLD_SILVER_PATH"], "s3a://silver/fact_listen")
+
+        env_path = PROJECT_ROOT / ".env"
+        if env_path.exists():
+            env_keys = _parse_env_keys(env_path)
+            self.assertEqual(len(env_keys), len(set(env_keys)), ".env has duplicate keys")
+            self.assertEqual(set(env_keys), set(example_keys), ".env and .env.example keys must match 1-to-1")
+            env_map = _parse_env_dict(env_path)
+            self.assertEqual(env_map["SILVER_PUSH_MINIO"], "true")
+            self.assertEqual(env_map["GOLD_SILVER_PATH"], "s3a://silver/fact_listen")
+
+    def test_strict_configs_fail_fast_when_env_vars_missing(self) -> None:
+        with (
+            patch("batch.common.config.load_env"),
+            patch("batch.common.spark.load_env"),
+            patch("batch.gold.catalog.load_env"),
+            patch("batch.gold.spark.load_env"),
+            patch("batch.airflow_tasks.load_env"),
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            for fn in (
+                BatchSparkConfig.from_env,
+                MinioConfig.from_env,
+                BatchProducerConfig,
+                BatchConsumerConfig.from_env_and_args,
+                BatchSilverConfig.from_env_and_args,
+                GoldSettings.from_env,
+                AlsConfig.from_env,
+                gold_engine,
+                airflow_tasks.default_batch_workers,
+            ):
+                with self.subTest(fn=fn.__qualname__):
+                    with self.assertRaises(ValueError):
+                        fn()
 
 
 class TestStreamingReaderAndChunkStaging(unittest.TestCase):

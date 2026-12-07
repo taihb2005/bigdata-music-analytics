@@ -1,7 +1,6 @@
 """Tests for Gold Spark ALS (7-day trend + trending cold-start), Delta Lake storage, and 00:45 UTC+7 schedule."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,55 +10,40 @@ from unittest.mock import MagicMock, patch
 import pyarrow as pa
 from deltalake import write_deltalake
 
-from batch.gold.__main__ import (
-    next_als_deadline_after_success,
-    should_run_als_on_startup,
-)
-from batch.common.config import AlsConfig, AlsScheduleConfig
+from batch.common.config import AlsConfig
 from batch.gold.als_job import purge_legacy_knn_tables
 from batch.gold.api import ApiError, GoldReader
 from batch.gold.catalog import Settings
 from batch.gold.delta_recommendations import DeltaRecommendationStore
 
 
-class AlsScheduleTests(unittest.TestCase):
-    def test_default_schedule_is_0045_utc7_equals_1745_utc(self):
-        with patch.dict(os.environ, {}, clear=True):
-            cfg = AlsScheduleConfig.from_env()
-        self.assertEqual(cfg.mode, "daily")
-        self.assertEqual(cfg.daily_hour_utc, 17)
-        self.assertEqual(cfg.daily_minute_utc, 45)
+class AlsConfigEnvTests(unittest.TestCase):
+    def test_als_config_from_env_requires_all_vars(self):
+        env = {
+            "GOLD_ALS_LOOKBACK_DAYS": "7",
+            "GOLD_ALS_HALF_LIFE_DAYS": "3.0",
+            "GOLD_ALS_ALPHA_LOVE": "0.5",
+            "GOLD_ALS_RANK": "24",
+            "GOLD_ALS_MAX_ITER": "10",
+            "GOLD_ALS_REG_PARAM": "0.1",
+            "GOLD_ALS_ALPHA": "10.0",
+            "GOLD_ALS_NUM_BLOCKS": "8",
+            "GOLD_ALS_TOP_N": "20",
+            "GOLD_ALS_TRENDING_LIMIT": "100",
+            "GOLD_ALS_SCORE_ROUND_DECIMALS": "4",
+            "GOLD_ALS_INCLUDE_DIM_USER": "true",
+        }
+        with patch("batch.common.config.load_env"), patch.dict(os.environ, env, clear=True):
+            cfg = AlsConfig.from_env()
+        self.assertEqual(cfg.lookback_days, 7)
+        self.assertEqual(cfg.rank, 24)
+        self.assertEqual(cfg.top_n, 20)
+        self.assertTrue(cfg.include_dim_user_cold_start)
 
-    def test_utc7_time_override_converts_to_utc(self):
-        with patch.dict(os.environ, {"GOLD_ALS_DAILY_TIME_UTC7": "00:45"}, clear=True):
-            cfg = AlsScheduleConfig.from_env()
-        self.assertEqual((cfg.daily_hour_utc, cfg.daily_minute_utc), (17, 45))
-
-    def test_should_run_on_startup_bootstrap_and_catchup(self):
-        cfg = AlsScheduleConfig()
-        now = datetime(2026, 12, 6, 18, 0, tzinfo=timezone.utc)  # 01:00 UTC+7
-        run_now, reason = should_run_als_on_startup(None, cfg, now)
-        self.assertTrue(run_now)
-        self.assertEqual(reason, "bootstrap_empty_gold_als")
-
-        # Completed before today's 17:45 UTC slot -> catchup
-        stale_marker = {"completed_at_utc": "2026-12-06T17:00:00Z"}
-        run_stale, reason_stale = should_run_als_on_startup(stale_marker, cfg, now)
-        self.assertTrue(run_stale)
-        self.assertEqual(reason_stale, "catchup_missed_daily_slot")
-
-        # Completed after today's 17:45 UTC slot -> wait for tomorrow
-        fresh_marker = {"completed_at_utc": "2026-12-06T17:46:00Z"}
-        run_fresh, reason_fresh = should_run_als_on_startup(fresh_marker, cfg, now)
-        self.assertFalse(run_fresh)
-        self.assertEqual(reason_fresh, "waiting_for_schedule")
-
-    def test_next_deadline_after_success(self):
-        cfg = AlsScheduleConfig()
-        due = datetime(2026, 12, 6, 17, 45, tzinfo=timezone.utc)
-        now = datetime(2026, 12, 6, 17, 47, tzinfo=timezone.utc)
-        nxt = next_als_deadline_after_success(now, due, cfg)
-        self.assertEqual(nxt, datetime(2026, 12, 7, 17, 45, tzinfo=timezone.utc))
+        missing = {k: v for k, v in env.items() if k != "GOLD_ALS_RANK"}
+        with patch("batch.common.config.load_env"), patch.dict(os.environ, missing, clear=True):
+            with self.assertRaises(ValueError):
+                AlsConfig.from_env()
 
 
 class LegacyKnnPurgeTests(unittest.TestCase):

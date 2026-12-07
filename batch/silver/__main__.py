@@ -49,9 +49,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bronze-prefix", help="Prefix tầng Bronze (mặc định: events)")
     parser.add_argument(
         "--push-minio",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
-        help="Tự động đẩy toàn bộ file Delta Silver/Quality/Demo local lên MinIO S3 sau khi chạy xong (hoặc qua SILVER_PUSH_MINIO=true)",
+        help="Đẩy toàn bộ file Delta Silver/Quality/Demo local lên MinIO S3 sau khi chạy xong (mặc định theo SILVER_PUSH_MINIO=true; truyền --no-push-minio để tắt)",
     )
     parser.add_argument(
         "--minio-silver-bucket",
@@ -103,7 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--engine",
         choices=["spark", "legacy"],
         default=None,
-        help="Động cơ thực thi tầng Silver: 'spark' (mặc định, giới hạn RAM nội bộ) hoặc 'legacy' (delta-rs)",
+        help="Động cơ thực thi tầng Silver: 'spark' hoặc 'legacy' (mặc định đọc từ BATCH_ENGINE trong .env)",
     )
     parser.add_argument(
         "--parse-chunk-rows",

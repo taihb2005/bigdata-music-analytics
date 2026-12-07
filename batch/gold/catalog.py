@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -13,9 +12,9 @@ from minio.error import S3Error
 
 from batch.common.config import (
     ALS_PIPELINE_VERSION,
-    DEFAULT_ALS_PREFIX,
     RECOMMENDATION_TABLES,
 )
+from common.env import load_env, require_env, require_env_bool
 
 
 DAILY_TABLES = (
@@ -43,32 +42,33 @@ class Settings:
 
     @classmethod
     def from_env(cls, *, prefix: str | None = None):
-        value = (os.getenv("GOLD_MINIO_ENDPOINT") or os.getenv("ANALYSIS_MINIO_ENDPOINT")
-                 or os.getenv("MINIO_ENDPOINT") or "localhost:9000").rstrip("/")
-        scheme = "https" if os.getenv("MINIO_SECURE", "").lower() in ("true", "1", "yes") else "http"
+        load_env()
+        value = require_env("MINIO_ENDPOINT").rstrip("/")
+        scheme = "https" if require_env_bool("MINIO_SECURE") else "http"
         url = urlsplit(value if "://" in value else f"{scheme}://{value}")
         if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.path or url.query or url.fragment:
             raise ValueError("Invalid Gold MinIO endpoint (expected host:port or HTTP(S) URL)")
-        access = os.getenv("MINIO_ACCESS_KEY") or os.getenv("MINIO_ROOT_USER")
-        secret = os.getenv("MINIO_SECRET_KEY") or os.getenv("MINIO_ROOT_PASSWORD")
-        if not access or not secret:
-            raise ValueError("Gold requires MinIO credentials")
-        source = "/".join(x for x in ("s3a://" + (os.getenv("MINIO_SILVER_BUCKET") or "silver"),
-                          os.getenv("MINIO_SILVER_PREFIX", "").strip("/"), "fact_listen") if x)
+        access = require_env("MINIO_ACCESS_KEY")
+        secret = require_env("MINIO_SECRET_KEY")
         resolved_prefix = (
             prefix.strip("/")
             if prefix is not None
-            else os.getenv("MINIO_GOLD_PREFIX", "batch_analysis").strip("/")
+            else require_env("MINIO_GOLD_PREFIX").strip("/")
         )
-        return cls(url.netloc, url.scheme == "https", access, secret,
-                   os.getenv("MINIO_GOLD_BUCKET") or "gold",
-                   resolved_prefix,
-                   os.getenv("GOLD_SILVER_PATH") or source)
+        return cls(
+            url.netloc,
+            url.scheme == "https",
+            access,
+            secret,
+            require_env("MINIO_GOLD_BUCKET"),
+            resolved_prefix,
+            require_env("GOLD_SILVER_PATH"),
+        )
 
     @classmethod
     def for_als_recommendations(cls):
-        rec_prefix = os.getenv("MINIO_GOLD_ALS_PREFIX", DEFAULT_ALS_PREFIX)
-        return cls.from_env(prefix=rec_prefix)
+        load_env()
+        return cls.from_env(prefix=require_env("MINIO_GOLD_ALS_PREFIX"))
 
     def with_prefix(self, prefix: str) -> "Settings":
         return Settings(

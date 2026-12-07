@@ -55,7 +55,6 @@ class TestSparkBronzeToSilverAcceptance(unittest.TestCase):
             lock_file_path=base / ".lock",
             future_event_threshold_seconds=300,
             engine="spark",
-            spark_shuffle_partitions=2,
             **cfg_overrides,
         )
         manager = SparkDeltaLakeManager(cfg, spark=self.spark)
@@ -460,7 +459,6 @@ class TestSparkSilverStressAndLifecycle(unittest.TestCase):
                 lock_file_path=root / ".lock",
                 engine="spark",
                 parse_chunk_rows=2000,
-                spark_shuffle_partitions=4,
             )
             with patch.dict(os.environ, {"BATCH_SPARK_DRIVER_MEMORY": "1024m"}, clear=False):
                 report = BronzeToSilverJob(config=cfg, storage=storage).run()

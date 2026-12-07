@@ -48,13 +48,14 @@ def _task_decorator_queues(source: str) -> dict[str, str]:
 
 
 class AirflowTaskFunctionsTests(unittest.TestCase):
-    def test_default_batch_workers_reads_env_and_enforces_minimum(self):
-        with patch.dict(os.environ, {"BATCH_PRODUCER_WORKERS": "6"}, clear=False):
-            self.assertEqual(airflow_tasks.default_batch_workers(), 6)
-        with patch.dict(os.environ, {"BATCH_PRODUCER_WORKERS": "0", "AIRFLOW_WORKER_CONCURRENCY": "3"}, clear=False):
-            self.assertEqual(airflow_tasks.default_batch_workers(), 1)
-        with patch.dict(os.environ, {"BATCH_PRODUCER_WORKERS": "", "AIRFLOW_WORKER_CONCURRENCY": "invalid"}, clear=False):
-            self.assertEqual(airflow_tasks.default_batch_workers(), 4)
+    def test_default_batch_workers_reads_env_strictly(self):
+        with patch("batch.airflow_tasks.load_env"):
+            with patch.dict(os.environ, {"BATCH_PRODUCER_WORKERS": "6"}, clear=True):
+                self.assertEqual(airflow_tasks.default_batch_workers(), 6)
+            for bad_env in ({}, {"BATCH_PRODUCER_WORKERS": "0"}, {"BATCH_PRODUCER_WORKERS": "invalid"}):
+                with patch.dict(os.environ, bad_env, clear=True):
+                    with self.assertRaises(ValueError):
+                        airflow_tasks.default_batch_workers()
 
     def test_plan_producer_shards_raises_when_no_users(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from batch.bronze.producer.config import DEFAULT_USERS_FILE, Settings, load_users_from_file
+from batch.bronze.producer.config import Settings, load_users_from_file
+from common.env import PROJECT_ROOT
 from batch.bronze.producer.demo import DEMO_TRIGGER, DEMO_USER, DemoClient
 from batch.bronze.producer.kafka import KafkaDeliveryError, KafkaWriter
 from batch.bronze.producer.lastfm import (
@@ -192,11 +193,12 @@ class DeliveryTests(unittest.TestCase):
 
 class SchedulerAndUsersFileTests(unittest.TestCase):
     def test_load_users_from_file_all_and_filtered(self):
-        all_users = load_users_from_file(DEFAULT_USERS_FILE)
+        users_fixture = PROJECT_ROOT / "dataset" / "users" / "showoffs_all_users.json"
+        all_users = load_users_from_file(users_fixture)
         self.assertEqual(len(all_users), 500)
         self.assertEqual(all_users[0], "Mudduck")
 
-        active_users = load_users_from_file(DEFAULT_USERS_FILE, statuses=("A",))
+        active_users = load_users_from_file(users_fixture, statuses=("A",))
         self.assertEqual(len(active_users), 406)
 
         with tempfile.TemporaryDirectory() as tmp:

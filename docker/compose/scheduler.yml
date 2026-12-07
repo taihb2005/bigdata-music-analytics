@@ -14,34 +14,17 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
     AIRFLOW__CORE__HOSTNAME_CALLABLE: socket.gethostname
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
-    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
-    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY}
-    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_POSTGRES_USER}:${AIRFLOW_POSTGRES_PASSWORD}@airflow-postgres/${AIRFLOW_POSTGRES_DB}
-    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://${AIRFLOW_POSTGRES_USER}:${AIRFLOW_POSTGRES_PASSWORD}@airflow-postgres/${AIRFLOW_POSTGRES_DB}
-    AIRFLOW__CELERY__BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
-    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Set AIRFLOW_JWT_SECRET in .env}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY:?Set AIRFLOW_API_SECRET_KEY in .env}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env}:${AIRFLOW_POSTGRES_PASSWORD:?Set AIRFLOW_POSTGRES_PASSWORD in .env}@airflow-postgres/${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env}:${AIRFLOW_POSTGRES_PASSWORD:?Set AIRFLOW_POSTGRES_PASSWORD in .env}@airflow-postgres/${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}
+    AIRFLOW__CELERY__BROKER_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
     AIRFLOW__CORE__DEFAULT_TIMEZONE: UTC
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
     AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
-    KAFKA_BOOTSTRAP_SERVERS: kafka:9094
-    MINIO_ENDPOINT: minio:9000
-    GOLD_MINIO_ENDPOINT: ${GOLD_MINIO_ENDPOINT:-minio:9000}
-    GOLD_SILVER_PATH: ${GOLD_SILVER_PATH:-/app/data/delta/silver/fact_listen}
-    SILVER_BASE_PATH: /app/data/delta/silver
-    QUALITY_BASE_PATH: /app/data/delta/quality
-    DEMO_SILVER_BASE_PATH: /app/data/delta/silver_demo
-    SILVER_LOCK_FILE: /app/data/delta/.silver_job.lock
-    SILVER_ENGINE: ${SILVER_ENGINE:-spark}
-    SILVER_PARSE_CHUNK_ROWS: ${SILVER_PARSE_CHUNK_ROWS:-5000}
-    SILVER_SPARK_SHUFFLE_PARTITIONS: ${SILVER_SPARK_SHUFFLE_PARTITIONS:-4}
-    BATCH_SPARK_MASTER: ${BATCH_SPARK_MASTER:-local[2]}
-    BATCH_SPARK_DRIVER_MEMORY: ${BATCH_SPARK_DRIVER_MEMORY:-1024m}
-    BATCH_SPARK_SHUFFLE_PARTITIONS: ${BATCH_SPARK_SHUFFLE_PARTITIONS:-4}
-    MALLOC_ARENA_MAX: "2"
-    PRODUCER_OUTPUT_DIR: /app/output
-    LASTFM_USERS_FILE: /app/dataset/users/showoffs_all_users.json
   volumes:
     - ./airflow/dags:/opt/airflow/dags
     - ./airflow/logs:/opt/airflow/logs
@@ -49,10 +32,10 @@ x-airflow-common: &airflow-common
     - ./airflow/plugins:/opt/airflow/plugins
     - ./common:/opt/airflow/app/common
     - ./batch:/opt/airflow/app/batch
-    - ./data/producer:/app/output
-    - ./data/delta:/app/data/delta
-    - ./dataset/users:/app/dataset/users:ro
-  user: "${AIRFLOW_UID}:0"
+    - ./data/producer:/opt/airflow/data/producer
+    - ./data/delta:/opt/airflow/data/delta
+    - ./dataset/users:/opt/airflow/app/dataset/users:ro
+  user: "${AIRFLOW_UID:?Set AIRFLOW_UID in .env}:0"
   depends_on: &airflow-common-depends-on
     redis:
       condition: service_healthy
@@ -66,19 +49,18 @@ services:
     profiles: ["batch", "all"]
     image: postgres:16
     container_name: airflow_postgres
-    mem_limit: ${AIRFLOW_POSTGRES_MEM_LIMIT:-384m}
     command: ["postgres", "-c", "shared_buffers=64MB", "-c", "work_mem=4MB", "-c", "max_connections=60"]
     environment:
-      POSTGRES_USER: ${AIRFLOW_POSTGRES_USER}
-      POSTGRES_PASSWORD: ${AIRFLOW_POSTGRES_PASSWORD}
-      POSTGRES_DB: ${AIRFLOW_POSTGRES_DB}
+      POSTGRES_USER: ${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${AIRFLOW_POSTGRES_PASSWORD:?Set AIRFLOW_POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}
     volumes:
       - airflow_postgres_data:/var/lib/postgresql/data
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "pg_isready -U ${AIRFLOW_POSTGRES_USER} -d ${AIRFLOW_POSTGRES_DB}",
+          "pg_isready -U ${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env} -d ${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}",
         ]
       interval: 10s
       retries: 5
@@ -95,15 +77,15 @@ services:
     command:
       - -c
       - |
-        mkdir -p /opt/airflow/{logs,dags,plugins,config} /app/{output,data/delta}
-        chown -R "${AIRFLOW_UID}:0" /opt/airflow/{logs,dags,plugins,config} /app/{output,data/delta}
+        mkdir -p /opt/airflow/{logs,dags,plugins,config,data/producer,data/delta}
+        chown -R "${AIRFLOW_UID:?Set AIRFLOW_UID in .env}:0" /opt/airflow/{logs,dags,plugins,config,data/producer,data/delta}
         exec /entrypoint airflow version
     environment:
       <<: *airflow-common-env
       _AIRFLOW_DB_MIGRATE: "true"
       _AIRFLOW_WWW_USER_CREATE: "true"
-      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER}
-      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:?Set AIRFLOW_ADMIN_USER in .env}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}
     user: "0:0"
 
   airflow-apiserver:
@@ -113,9 +95,9 @@ services:
     command: api-server
     environment:
       <<: *airflow-common-env
-      AIRFLOW__API__WORKERS: "1"
+      AIRFLOW__API__WORKERS: "${AIRFLOW_API_WORKERS:?Set AIRFLOW_API_WORKERS in .env}"
     ports:
-      - "${AIRFLOW_PORT}:8080"
+      - "${AIRFLOW_PORT:?Set AIRFLOW_PORT in .env}:8080"
     healthcheck:
       test:
         ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
@@ -136,7 +118,7 @@ services:
     command: scheduler
     environment:
       <<: *airflow-common-env
-      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "${AIRFLOW_SCHEDULER_PARSING_PROCESSES:?Set AIRFLOW_SCHEDULER_PARSING_PROCESSES in .env}"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
       interval: 30s
@@ -154,10 +136,9 @@ services:
     container_name: airflow_dag_processor
     hostname: airflow_dag_processor
     command: dag-processor
-    mem_limit: ${AIRFLOW_DAG_PROCESSOR_MEM_LIMIT:-384m}
     environment:
       <<: *airflow-common-env
-      AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "1"
+      AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "${AIRFLOW_DAG_PROCESSOR_PARSING_PROCESSES:?Set AIRFLOW_DAG_PROCESSOR_PARSING_PROCESSES in .env}"
     healthcheck:
       test:
         [
@@ -200,14 +181,12 @@ services:
     container_name: airflow_worker
     hostname: airflow_worker
     command:
-      [
-        "celery",
-        "worker",
-        "-q",
-        "default,ingestion",
-        "--concurrency",
-        "${AIRFLOW_WORKER_CONCURRENCY:-2}",
-      ]
+      - celery
+      - worker
+      - -q
+      - default,ingestion
+      - --concurrency
+      - ${AIRFLOW_WORKER_CONCURRENCY:?Set AIRFLOW_WORKER_CONCURRENCY in .env}
     healthcheck:
       test:
         - "CMD-SHELL"
@@ -233,9 +212,15 @@ services:
     <<: *airflow-common
     container_name: airflow_spark_worker
     hostname: airflow_spark_worker
-    command: ["celery", "worker", "-q", "silver,gold", "--concurrency", "1"]
-    mem_limit: ${SPARK_WORKER_MEM_LIMIT:-2560m}
-    memswap_limit: ${SPARK_WORKER_MEM_LIMIT:-2560m}
+    command:
+      - celery
+      - worker
+      - -q
+      - silver,gold
+      - --concurrency
+      - ${SPARK_WORKER_CONCURRENCY:?Set SPARK_WORKER_CONCURRENCY in .env}
+    mem_limit: ${SPARK_WORKER_MEM_LIMIT:?Set SPARK_WORKER_MEM_LIMIT in .env}
+    memswap_limit: ${SPARK_WORKER_MEM_LIMIT:?Set SPARK_WORKER_MEM_LIMIT in .env}
     healthcheck:
       test:
         - "CMD-SHELL"
@@ -247,6 +232,7 @@ services:
     environment:
       <<: *airflow-common-env
       DUMB_INIT_SETSID: "0"
+      MALLOC_ARENA_MAX: "2"
     restart: always
     depends_on:
       <<: *airflow-common-depends-on

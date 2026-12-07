@@ -4,22 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from batch.common.config import (
-    S3A_CONNECTION_MAX,
-    S3A_FAST_UPLOAD_BUFFER,
-    S3A_READAHEAD_RANGE,
-    S3A_THREADS_MAX,
-    SPARK_ANALYTICS_SHUFFLE_PARTITIONS,
-    SPARK_BROADCAST_THRESHOLD,
-    SPARK_DELTA_SNAPSHOT_PARTITIONS,
-    SPARK_DRIVER_MAX_RESULT_SIZE,
-    SPARK_DRIVER_MEMORY,
-    SPARK_JVM_EXTRA_OPTIONS,
-    SPARK_MASTER_DEFAULT,
-    SPARK_MAX_PARTITION_BYTES,
-    SPARK_MEMORY_FRACTION,
-    SPARK_MEMORY_STORAGE_FRACTION,
-)
+from batch.common.config import BatchSparkConfig, load_env
 
 
 def spark_uri(path: str | Path) -> str:
@@ -46,7 +31,10 @@ def session(
     """Build or get a memory-bounded Spark 3.5.x session with Delta 3.3.3 and optional S3A config."""
     from pyspark.sql import SparkSession
 
-    master = os.getenv("BATCH_SPARK_MASTER", SPARK_MASTER_DEFAULT)
+    load_env()
+    cfg = BatchSparkConfig.from_env()
+
+    master = cfg.master
     if master.startswith("local"):
         # The local driver/executors also work in containers with networking disabled.
         os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
@@ -54,31 +42,29 @@ def session(
     resolved_driver_memory = (
         str(driver_memory).strip()
         if driver_memory is not None and str(driver_memory).strip()
-        else os.getenv("BATCH_SPARK_DRIVER_MEMORY", SPARK_DRIVER_MEMORY)
+        else cfg.driver_memory
     )
-    max_result_size = os.getenv("BATCH_SPARK_MAX_RESULT_SIZE", SPARK_DRIVER_MAX_RESULT_SIZE)
-    extra_java_opts = os.getenv("BATCH_SPARK_EXTRA_JAVA_OPTIONS", SPARK_JVM_EXTRA_OPTIONS)
-    broadcast_threshold = os.getenv("BATCH_SPARK_BROADCAST_THRESHOLD", SPARK_BROADCAST_THRESHOLD)
     resolved_max_part_bytes = (
         str(max_partition_bytes).strip()
         if max_partition_bytes is not None and str(max_partition_bytes).strip()
-        else os.getenv("BATCH_SPARK_MAX_PARTITION_BYTES", SPARK_MAX_PARTITION_BYTES)
+        else cfg.max_partition_bytes
     )
     resolved_shuffle = (
         str(int(shuffle_partitions))
         if shuffle_partitions is not None
-        else os.getenv("BATCH_SPARK_SHUFFLE_PARTITIONS", str(SPARK_ANALYTICS_SHUFFLE_PARTITIONS))
+        else str(cfg.shuffle_partitions)
     )
+    resolved_vacuum_parallelism = str(cfg.vacuum_parallelism)
 
     builder = (
         SparkSession.builder.appName(app_name)
         .master(master)
         .config("spark.driver.memory", resolved_driver_memory)
-        .config("spark.driver.maxResultSize", max_result_size)
-        .config("spark.driver.extraJavaOptions", extra_java_opts)
-        .config("spark.memory.fraction", str(SPARK_MEMORY_FRACTION))
-        .config("spark.memory.storageFraction", str(SPARK_MEMORY_STORAGE_FRACTION))
-        .config("spark.sql.autoBroadcastJoinThreshold", broadcast_threshold)
+        .config("spark.driver.maxResultSize", cfg.max_result_size)
+        .config("spark.driver.extraJavaOptions", cfg.extra_java_options)
+        .config("spark.memory.fraction", str(cfg.memory_fraction))
+        .config("spark.memory.storageFraction", str(cfg.memory_storage_fraction))
+        .config("spark.sql.autoBroadcastJoinThreshold", cfg.broadcast_threshold)
         .config("spark.sql.files.maxPartitionBytes", resolved_max_part_bytes)
         .config("spark.sql.adaptive.enabled", "true")
         .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
@@ -86,8 +72,8 @@ def session(
         .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", resolved_shuffle)
-        .config("spark.databricks.delta.snapshotPartitions", str(SPARK_DELTA_SNAPSHOT_PARTITIONS))
-        .config("spark.databricks.delta.vacuum.parallelDelete.parallelism", "2")
+        .config("spark.databricks.delta.snapshotPartitions", str(cfg.delta_snapshot_partitions))
+        .config("spark.databricks.delta.vacuum.parallelDelete.parallelism", resolved_vacuum_parallelism)
         .config("spark.sql.parquet.outputTimestampType", "TIMESTAMP_MICROS")
         .config("spark.ui.showConsoleProgress", "false")
         .config("spark.ui.enabled", "false")
@@ -116,11 +102,11 @@ def session(
             "fs.s3a.connection.ssl.enabled": str(secure).lower(),
             "fs.s3a.aws.credentials.provider": "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
             "fs.s3a.impl": "org.apache.hadoop.fs.s3a.S3AFileSystem",
-            "fs.s3a.connection.maximum": str(S3A_CONNECTION_MAX),
-            "fs.s3a.threads.max": str(S3A_THREADS_MAX),
-            "fs.s3a.readahead.range": S3A_READAHEAD_RANGE,
+            "fs.s3a.connection.maximum": str(cfg.s3a_connection_max),
+            "fs.s3a.threads.max": str(cfg.s3a_threads_max),
+            "fs.s3a.readahead.range": cfg.s3a_readahead_range,
             "fs.s3a.fast.upload": "true",
-            "fs.s3a.fast.upload.buffer": S3A_FAST_UPLOAD_BUFFER,
+            "fs.s3a.fast.upload.buffer": cfg.s3a_fast_upload_buffer,
         }
         for key, value in s3a_options.items():
             builder = builder.config("spark.hadoop." + key, value)
@@ -132,7 +118,7 @@ def session(
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     spark.conf.set("spark.sql.shuffle.partitions", resolved_shuffle)
     spark.conf.set("spark.sql.files.maxPartitionBytes", resolved_max_part_bytes)
-    spark.conf.set("spark.databricks.delta.vacuum.parallelDelete.parallelism", "2")
+    spark.conf.set("spark.databricks.delta.vacuum.parallelDelete.parallelism", resolved_vacuum_parallelism)
     if s3a_options:
         hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
         for key, value in s3a_options.items():

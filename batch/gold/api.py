@@ -2,16 +2,12 @@
 import argparse
 import json
 import logging
-import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from common.env import load_env
+from common.env import load_env, require_env
 
-from batch.common.config import (
-    DEFAULT_ALS_PREFIX,
-    USER_RECOMMENDATIONS_TABLE,
-)
+from batch.common.config import USER_RECOMMENDATIONS_TABLE
 from .catalog import RUN_ID, Settings
 from .delta_recommendations import DeltaRecommendationStore
 from .parquet import GoldStore
@@ -36,7 +32,8 @@ def integer_param(query, name, default, low, high):
 def _derive_recommendation_store(store):
     if store is None or not hasattr(store, "settings"):
         return None
-    rec_prefix = os.getenv("MINIO_GOLD_ALS_PREFIX", DEFAULT_ALS_PREFIX)
+    load_env()
+    rec_prefix = require_env("MINIO_GOLD_ALS_PREFIX")
     return DeltaRecommendationStore(store.settings.with_prefix(rec_prefix))
 
 

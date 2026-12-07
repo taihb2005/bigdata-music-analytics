@@ -143,8 +143,6 @@ class SparkDeltaLakeManager:
                 access=self.config.minio_access_key if has_s3 else None,
                 secret=self.config.minio_secret_key if has_s3 else None,
                 secure=self.config.minio_secure if has_s3 else False,
-                shuffle_partitions=self.config.spark_shuffle_partitions,
-                driver_memory=self.config.spark_driver_memory,
             )
             self._owns_spark = True
         return self._spark

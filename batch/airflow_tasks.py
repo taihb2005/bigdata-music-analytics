@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
-import os
 from typing import Any
 
 from batch.bronze.producer.config import Settings, load_users_from_file
@@ -15,17 +14,15 @@ from batch.bronze.producer.pipeline import (
 )
 from batch.bronze.producer.window import current_hour, window
 from batch.common.config import _parse_user_statuses
+from common.env import load_env, require_env_int
 
 logger = logging.getLogger("batch.airflow_tasks")
 
 
 def default_batch_workers() -> int:
-    """Resolve default number of parallel producer shards."""
-    raw = os.getenv("BATCH_PRODUCER_WORKERS") or os.getenv("AIRFLOW_WORKER_CONCURRENCY") or "4"
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 4
+    """Resolve number of parallel producer shards strictly from BATCH_PRODUCER_WORKERS."""
+    load_env()
+    return require_env_int("BATCH_PRODUCER_WORKERS", minimum=1)
 
 
 def resolve_task_users(
@@ -174,6 +171,13 @@ def run_bronze_to_silver(trigger_time: int | None = None) -> dict[str, Any]:
     )
     report = BronzeToSilverJob().run()
     result = dict(report.to_dict())
+    if report.minio_sync is not None:
+        logger.info(
+            "Silver pushed to MinIO endpoint=%s (uploaded_files=%s, skipped_files=%s)",
+            report.minio_sync.get("endpoint"),
+            report.minio_sync.get("uploaded_files"),
+            report.minio_sync.get("skipped_files"),
+        )
     result["target_trigger_time"] = target_trigger
     result["target_window_start"] = window_start
     result["target_window_end"] = window_end

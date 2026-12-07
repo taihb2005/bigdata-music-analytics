@@ -755,7 +755,7 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
             for key in target_storage.objects["custom-silver"]:
                 self.assertTrue(key.startswith("v1/delta/"))
 
-    def test_silver_job_run_with_push_to_minio_auto_syncs(self) -> None:
+    def test_silver_job_run_pushes_to_minio_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             storage = MockStorageClient()
             ev = make_sample_event(uts=1700000100, track_name="Auto Sync Song", source="lastfm")
@@ -768,9 +768,9 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
                 quality_base_path=str(root / "delta" / "quality"),
                 demo_silver_base_path=str(root / "delta" / "silver_demo"),
                 lock_file_path=root / "delta" / ".silver_job.lock",
-                push_to_minio=True,
                 engine="legacy",
             )
+            self.assertTrue(cfg.push_to_minio)
             report = BronzeToSilverJob(config=cfg, storage=storage).run()
             self.assertEqual(report.status, "succeeded")
             self.assertIsNotNone(report.minio_sync)
@@ -796,14 +796,38 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
                 "--force",
             ]
         )
-        cleaned_env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.startswith(("SILVER_PUSH_", "MINIO_SILVER_", "MINIO_QUALITY_", "MINIO_DEMO_SILVER_"))
+        args_no_push = parser.parse_args(["run", "--no-push-minio"])
+
+        base_env = {
+            "MINIO_ENDPOINT": "minio:9000",
+            "MINIO_SECURE": "false",
+            "MINIO_ACCESS_KEY": "minio",
+            "MINIO_SECRET_KEY": "minio123",
+            "MINIO_BUCKET": "bronze",
+            "MINIO_PREFIX": "events",
+            "BATCH_ENGINE": "spark",
+            "SILVER_PIPELINE_VERSION": "1.0.0",
+            "SILVER_BASE_PATH": "data/delta/silver",
+            "QUALITY_BASE_PATH": "data/delta/quality",
+            "DEMO_SILVER_BASE_PATH": "data/delta/silver_demo",
+            "SILVER_FUTURE_THRESHOLD_SECONDS": "300",
+            "SILVER_PARTITION_BY_DATE": "false",
+            "SILVER_LOCK_FILE": "data/delta/.silver_job.lock",
+            "SILVER_PUSH_MINIO": "true",
+            "MINIO_SILVER_BUCKET": "silver",
+            "MINIO_QUALITY_BUCKET": "quality",
+            "MINIO_DEMO_SILVER_BUCKET": "silver-demo",
+            "MINIO_SILVER_PREFIX": "",
+            "SILVER_PUSH_INCLUDE_QUALITY": "true",
+            "SILVER_PUSH_FORCE": "false",
+            "SILVER_REPROCESS_ALL": "false",
+            "SILVER_VACUUM_RETENTION_HOURS": "24",
+            "SILVER_PARSE_CHUNK_ROWS": "5000",
         }
-        with patch("batch.common.config.load_env"), patch.dict(os.environ, cleaned_env, clear=True):
+        with patch("batch.common.config.load_env"), patch.dict(os.environ, base_env, clear=True):
             cfg = BatchSilverConfig.from_env_and_args(args_run)
             default_cfg = BatchSilverConfig.from_env_and_args(parser.parse_args(["run"]))
+            no_push_cfg = BatchSilverConfig.from_env_and_args(args_no_push)
 
         self.assertTrue(cfg.push_to_minio)
         self.assertEqual(cfg.minio_silver_bucket, "custom-silver")
@@ -811,21 +835,27 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
         self.assertFalse(cfg.push_include_quality)
         self.assertTrue(cfg.push_force)
 
-        self.assertFalse(default_cfg.push_to_minio)
+        self.assertTrue(default_cfg.push_to_minio)
         self.assertTrue(default_cfg.push_include_quality)
         self.assertFalse(default_cfg.push_force)
+        self.assertFalse(no_push_cfg.push_to_minio)
 
         args_push = parser.parse_args(["push-minio", "--force"])
         self.assertEqual(args_push.command, "push-minio")
         self.assertTrue(args_push.force)
 
         args_spark = parser.parse_args(["run", "--engine", "spark", "--parse-chunk-rows", "2500"])
-        with patch("batch.common.config.load_env"), patch.dict(os.environ, cleaned_env, clear=True):
+        with patch("batch.common.config.load_env"), patch.dict(os.environ, base_env, clear=True):
             spark_cfg = BatchSilverConfig.from_env_and_args(args_spark)
         self.assertEqual(spark_cfg.engine, "spark")
         self.assertEqual(spark_cfg.parse_chunk_rows, 2500)
         self.assertEqual(default_cfg.engine, "spark")
         self.assertEqual(default_cfg.parse_chunk_rows, 5000)
+
+        missing_env = {k: v for k, v in base_env.items() if k != "SILVER_PUSH_MINIO"}
+        with patch("batch.common.config.load_env"), patch.dict(os.environ, missing_env, clear=True):
+            with self.assertRaises(ValueError):
+                BatchSilverConfig.from_env_and_args(parser.parse_args(["run"]))
 
 
 class TestSilverVacuum(unittest.TestCase):

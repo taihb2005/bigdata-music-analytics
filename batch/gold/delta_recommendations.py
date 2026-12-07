@@ -1,10 +1,9 @@
 """Đọc bảng gợi ý Spark ALS Top-20 từ Delta Lake trên MinIO cho tầng Serving API."""
 from __future__ import annotations
 
-import os
 from typing import Any
 
-from batch.common.config import DEFAULT_ALS_PREFIX, USER_RECOMMENDATIONS_TABLE
+from batch.common.config import USER_RECOMMENDATIONS_TABLE
 from .catalog import Settings
 
 
@@ -16,14 +15,10 @@ class DeltaRecommendationStore:
         if table_uri is not None:
             self.table_uri = table_uri
         else:
-            override = (os.getenv("GOLD_ALS_DELTA_PATH") or "").strip()
-            if override:
-                self.table_uri = override
-            else:
-                prefix = (os.getenv("MINIO_GOLD_ALS_PREFIX") or self.settings.prefix or DEFAULT_ALS_PREFIX).strip("/")
-                self.table_uri = (
-                    f"s3://{self.settings.bucket}/{prefix}" if prefix else f"s3://{self.settings.bucket}"
-                )
+            prefix = self.settings.prefix.strip("/")
+            self.table_uri = (
+                f"s3://{self.settings.bucket}/{prefix}" if prefix else f"s3://{self.settings.bucket}"
+            )
 
     def _storage_options(self) -> dict[str, str] | None:
         if "://" not in self.table_uri:

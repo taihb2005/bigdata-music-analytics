@@ -35,9 +35,9 @@ services:
     command:
       - /opt/spark/bin/spark-submit
       - --master
-      - ${STREAM_SPARK_MASTER:-local[2]}
+      - ${STREAM_SPARK_MASTER:?Set STREAM_SPARK_MASTER in .env}
       - --driver-memory
-      - ${STREAM_SPARK_DRIVER_MEMORY:-768m}
+      - ${STREAM_SPARK_DRIVER_MEMORY:?Set STREAM_SPARK_DRIVER_MEMORY in .env}
       - --conf
       - spark.driver.maxResultSize=128m
       - --conf
@@ -66,7 +66,7 @@ services:
       - --starting-offsets
       - earliest
       - --max-offsets-per-trigger
-      - ${STREAM_MAX_OFFSETS_PER_TRIGGER:-1000}
+      - ${STREAM_MAX_OFFSETS_PER_TRIGGER:?Set STREAM_MAX_OFFSETS_PER_TRIGGER in .env}
       - --hbase-host
       - hbase
       - --redis-url
@@ -87,8 +87,8 @@ services:
       kafka-init:
         condition: service_completed_successfully
     restart: unless-stopped
-    mem_limit: ${STREAM_SPARK_MEM_LIMIT:-1536m}
-    memswap_limit: ${STREAM_SPARK_MEM_LIMIT:-1536m}
+    mem_limit: ${STREAM_SPARK_MEM_LIMIT:?Set STREAM_SPARK_MEM_LIMIT in .env}
+    memswap_limit: ${STREAM_SPARK_MEM_LIMIT:?Set STREAM_SPARK_MEM_LIMIT in .env}
     networks:
       - music-net
 
