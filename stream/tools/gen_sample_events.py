@@ -1,8 +1,12 @@
-"""Sinh dữ liệu scrobble giả (đúng định dạng event thật) để thử nghiệm và đo tải.
+"""Sinh dữ liệu scrobble giả theo đúng schema "1.0" của producer batch, để thử nghiệm và đo tải.
 
 Poll Last.fm thật chỉ cho khoảng 1 event mỗi giây hoặc ít hơn, không đủ để chứng minh thông lượng. Công cụ
 này tạo log nhiều ngày, mỗi user có thể loại ưa thích RIÊNG cho từng thứ trong tuần, rồi dùng
-stream/producer/replay_scrobbles.py để phát lại vào Kafka với tốc độ tuỳ chọn.
+stream/producer/replay_scrobbles.py để phát lại vào Kafka (topic events.demo.lastfm) với tốc độ tuỳ chọn.
+
+Message giống hệt message producer batch gửi (batch/bronze/producer/schema.py): `source = "demo"`, có
+`trigger_time` là giờ tròn ngay sau lúc nghe (cửa sổ một giờ của producer), kèm thời lượng bài và tag
+(tag = thể loại), nên speed xử lý y như dữ liệu thật mà không gọi Last.fm.
 
   python -m stream.tools.gen_sample_events --users 30 --events 3000 --days 14
 """
@@ -20,7 +24,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from stream.common.lastfm_client import add_empty_metadata, normalize_track
+from stream.common.bronze_event import BRONZE_SCHEMA_VERSION, bronze_event_id  # noqa: E402
 
 GENRES = ["rock", "pop", "jazz", "metal", "electronic", "hiphop", "classical", "folk"]
 
@@ -33,10 +37,50 @@ def build_catalog(rng: random.Random) -> dict[str, list[dict]]:
         for a in range(6):
             artist = f"{genre.title()} Artist {a}"
             for t in range(5):
-                entries.append({"artist": artist, "album": f"{artist} Album {t % 2}", "track": f"{genre.title()} Song {a}-{t}"})
+                entries.append({"artist": artist, "album": f"{artist} Album {t % 2}", "track": f"{genre.title()} Song {a}-{t}",
+                                "duration_ms": rng.randint(150, 330) * 1000})
         rng.shuffle(entries)
         catalog[genre] = entries
     return catalog
+
+
+def _iso(ts: int) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+def make_event(name: str, entry: dict, genre: str, ts: int, rng: random.Random) -> dict:
+    """Một message theo schema "1.0" của producer batch."""
+    scrobble = {
+        "name": entry["track"], "mbid": None, "loved": "1" if rng.random() < 0.05 else "0",
+        "date": {"uts": str(ts), "text": datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d %b %Y, %H:%M")},
+        "image": [],
+        "artist": {"name": entry["artist"], "mbid": None},
+        "album": {"name": entry["album"], "mbid": None},
+    }
+    trigger = (ts // 3600 + 1) * 3600  # producer lấy trọn giờ [trigger − 3600, trigger)
+    return {
+        "schema_version": BRONZE_SCHEMA_VERSION,
+        "event_id": bronze_event_id(name, scrobble),
+        "source": "demo",
+        "trigger_time": trigger,
+        # Producer gửi vài phút sau khi cửa sổ đóng.
+        "ingested_at": _iso(trigger + rng.randint(30, 400)),
+        "metadata_errors": [],
+        "scrobble_event": scrobble,
+        "user_profile": {
+            "id": None, "name": name, "realname": None, "country": None, "playcount": None,
+            "artist_count": None, "track_count": None, "registered": None,
+        },
+        "track_metadata": {
+            "duration": str(entry["duration_ms"]), "listeners": None, "playcount": None, "userplaycount": None,
+            "toptags": {"tag": [{"name": genre}]}, "wiki": None,
+        },
+        "artist_metadata": {
+            "stats": {"userplaycount": None}, "similar": {"artist": []},
+            "tags": {"tag": [{"name": genre}]}, "bio": None,
+        },
+        "album_metadata": {"playcount": None, "userplaycount": None, "tracks": {"track": []}, "wiki": None},
+    }
 
 
 def generate(users: int, events: int, days: int, seed: int, end_ts: int | None = None) -> list[dict]:
@@ -52,19 +96,7 @@ def generate(users: int, events: int, days: int, seed: int, end_ts: int | None =
         ts = end - rng.randint(60, window)
         dow = datetime.fromtimestamp(ts, tz=timezone.utc).isoweekday()
         genre = favorite[(name, dow)] if rng.random() < 0.7 else rng.choice(GENRES)
-        entry = rng.choice(catalog[genre])
-        track = {
-            "name": entry["track"], "mbid": "", "loved": "1" if rng.random() < 0.05 else "0",
-            "artist": {"name": entry["artist"], "mbid": ""},
-            "album": {"#text": entry["album"], "mbid": ""},
-            "image": [], "url": "",
-            "date": {"uts": str(ts), "#text": ""},
-        }
-        event = add_empty_metadata(normalize_track(name, track), name)
-        event["source"] = "synthetic"  # dữ liệu giả: Spark không yêu cầu metadata Last.fm cho nó
-        # Giả lập độ trễ scrobble điển hình (vài phút) giữa lúc nghe và lúc ghi nhận.
-        event["ingested_at"] = datetime.fromtimestamp(ts + rng.randint(30, 400), tz=timezone.utc).isoformat()
-        rows.append(event)
+        rows.append(make_event(name, rng.choice(catalog[genre]), genre, ts, rng))
     rows.sort(key=lambda event: int(event["scrobble_event"]["date"]["uts"]))
     return rows
 

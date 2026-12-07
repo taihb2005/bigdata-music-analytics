@@ -7,7 +7,7 @@ FROM apache/airflow:3.0.2-python3.11
 USER root
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openjdk-17-jre-headless ca-certificates gcc libc-dev \
+    && apt-get install -y --no-install-recommends openjdk-17-jre-headless ca-certificates gcc libc-dev libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements/common.txt requirements/batch.txt requirements/gold.txt requirements/spark.txt /tmp/requirements/

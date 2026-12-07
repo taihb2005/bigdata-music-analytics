@@ -1,10 +1,10 @@
 # Luồng stream
 
-Speed layer đọc message của **producer batch** (Celery, `batch/producer/`), là nguồn dữ liệu duy nhất của project. Hợp đồng giữa hai nhóm (topic, schema, khóa, ánh xạ `fact_listen`): `docs/architecture.md`.
+Speed layer đọc message của **producer batch** (Airflow, `batch/bronze/producer/`), là nguồn dữ liệu duy nhất của project. Hợp đồng giữa hai nhóm (topic, schema, khóa, ánh xạ `fact_listen`): `docs/architecture.md`.
 
 ```mermaid
 flowchart TD
-    P[Producer batch<br/>Celery, mỗi giờ lấy trọn giờ trước] --> D[(Kafka events.bronze.lastfm<br/>key = username)]
+    P[Producer batch<br/>Airflow, mỗi giờ lấy trọn giờ trước] --> D[(Kafka events.bronze.lastfm<br/>key = username)]
     RP[Replay / dữ liệu giả<br/>replay_scrobbles] --> DM[(Kafka events.demo.lastfm)]
 
     D --> E[Spark Structured Streaming<br/>chỉ đọc Kafka, micro-batch 10 giây]
@@ -32,6 +32,8 @@ flowchart TD
     API --> H
 ```
 
+Bản ảnh của sơ đồ (cho slide hoặc nơi không hiển thị Mermaid): [`docs/img/stream-flow.png`](img/stream-flow.png). Sửa sơ đồ thì xuất lại ảnh.
+
 Batch consumer chỉ đọc `events.bronze.lastfm`, nên dữ liệu giả ở `events.demo.lastfm` không lẫn vào tầng Bronze của batch.
 
 ## Thành phần
@@ -41,12 +43,13 @@ Batch consumer chỉ đọc `events.bronze.lastfm`, nên dữ liệu giả ở `
 | Đọc message batch | `stream/common/bronze_event.py` | Nhận biết message batch, lấy username, duration, tags, `ingested_at` |
 | Spark job | `stream/processing/spark_speed_layer.py` | Đọc `events.bronze.lastfm` và `events.demo.lastfm`, gọi `process_events` cho từng partition |
 | Lõi xử lý | `stream/processing/pipeline.py` | Toàn bộ nghiệp vụ speed layer (test được không cần Spark) |
-| Redis | `stream/processing/realtime_store.py` | Lua khử trùng và cập nhật thống kê; top-K theo cửa sổ |
+| Redis (`redis-speed`, riêng của speed) | `stream/processing/realtime_store.py` | Lua khử trùng và cập nhật thống kê; top-K theo cửa sổ |
 | `fact_listen` | `stream/common/fact_listen.py` | Ánh xạ message sang dòng phẳng, theo `docs/architecture.md` mục 3.5 |
-| Replay | `stream/producer/replay_scrobbles.py` | Phát lại log JSONL vào `events.demo.lastfm` để demo và đo tải |
-| Worker, Sink | `stream/metadata/` | Chỉ còn dùng cho event định dạng cũ có `source=lastfm` |
+| Replay | `stream/producer/replay_scrobbles.py`, `stream/tools/gen_sample_events.py` | Sinh dữ liệu giả theo schema "1.0" của batch và phát lại vào `events.demo.lastfm` để demo và đo tải |
+| Worker, Sink | `stream/metadata/` | Chỉ còn dùng cho event định dạng cũ có `source=lastfm`; mặc định không chạy (profile `legacy`) |
 | Producer cũ | `stream/producer/produce_scrobbles.py` | **Ngừng dùng** (profile `legacy`); ghi vào `scrobble.raw`, Spark không đọc topic này nữa |
-| API | `stream/api/server.py` | Đọc Redis và HBase |
+| Gợi ý thời gian thực | `stream/processing/recommend_store.py`, `stream/tools/backfill_recs.py` | Đồ thị "nghe cùng nhau" cập nhật mỗi micro-batch; gợi ý bài nghe tiếp theo bài vừa nghe, kèm lý do |
+| API | `stream/api/server.py` | Đọc Redis và HBase; `/users/<u>/recommendations` |
 
 ## Điều cần biết khi đọc số liệu
 

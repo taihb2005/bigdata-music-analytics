@@ -575,9 +575,12 @@ class SampleAndReplayTests(unittest.TestCase):
         self.assertEqual(a, b)
         times = [int(e["scrobble_event"]["date"]["uts"]) for e in a]
         self.assertEqual(times, sorted(times))
-        self.assertTrue(all(e["event_type"] == "scrobble" for e in a))
+        self.assertTrue(all(e["schema_version"] == "1.0" for e in a))  # message giống producer batch
         fact = to_fact_listen(a[0])
         self.assertEqual(list(fact), FACT_LISTEN_FIELDS)
+        self.assertEqual(fact["event_id"], a[0]["event_id"])
+        self.assertIsNotNone(fact["duration_ms"])  # thời lượng và tag lấy từ message, không gọi Last.fm
+        self.assertEqual(fact["tag_source"], "track")
 
     def test_replay_keeps_times_and_event_id_by_default(self) -> None:
         event = make_event()

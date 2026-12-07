@@ -5,7 +5,7 @@ Hệ thống phân tích thói quen và xu hướng nghe nhạc từ Last.fm the
 Worker Gold dùng **Spark 3.5.6 + Delta 3.3.3** để đọc `fact_listen` và tổng hợp báo cáo. [Hướng dẫn chạy Gold với Spark](docs/spark_batch.md)
 
 ```text
-Last.fm ── producer batch (Celery, mỗi giờ) ──► Kafka events.bronze.lastfm ──► batch consumer → MinIO Bronze
+Last.fm ── producer batch (Airflow, mỗi giờ) ──► Kafka events.bronze.lastfm ──► batch consumer → MinIO Bronze
                                                         │                                            │
                        replay ──► Kafka events.demo.lastfm                     Silver (Delta Lake)
                                                         │                                            │
@@ -13,7 +13,7 @@ Last.fm ── producer batch (Celery, mỗi giờ) ──► Kafka events.bronz
                                                         │  process_events()                          │
               ┌─────────────────────────────────────────┴───────────────┐                            │
               ▼                                                         ▼                            ▼
-   HBase: event thô, fact_listen,                        Redis (DB 2): khử trùng event_id,           │
+   HBase: event thô, fact_listen,                        redis-speed: khử trùng event_id,            │
    snapshot theo user/ngày                               thống kê user, top-K 5 phút → 24 giờ        │
                                                                                                      ▼
                                                                                           API HTTP Batch Gold
@@ -36,32 +36,34 @@ Copy-Item .env.example .env
 | HTTP API | `API_PORT` | `8001` → `8000` | `${HOST_BIND_IP:-127.0.0.1}` |
 | MinIO API, Console | `MINIO_API_PORT`, `MINIO_CONSOLE_PORT` | `9000`, `9001` | `${HOST_BIND_IP:-127.0.0.1}` |
 | Kafka External | `KAFKA_EXTERNAL_PORT` | `9092` | `${HOST_BIND_IP:-127.0.0.1}` |
-| Redis | `REDIS_PORT` | `6379` (cần mật khẩu) | `${HOST_BIND_IP:-127.0.0.1}` |
-| HBase Master, Thrift, REST | — | `16010`, `9090`, `8080` | `${HOST_BIND_IP:-127.0.0.1}` |
+| Redis (broker của Airflow) | `REDIS_PORT` | `6379` (cần mật khẩu) | `${HOST_BIND_IP:-127.0.0.1}` |
+| Redis của speed (`redis-speed`) | `REDIS_SPEED_HOST_PORT` | `6380` (cần mật khẩu) | `127.0.0.1` |
+| API speed (`speed-api`) | `SPEED_API_HOST_PORT` | `8002` → `8000` | `127.0.0.1` |
+| HBase Master, Thrift | — | `16010`, `9090` | `${HOST_BIND_IP:-127.0.0.1}` |
 
 ---
 
 ## 2. Khởi động bằng Docker Compose
 
-`docker-compose.yml` gốc nạp các file con trong `docker/compose/` (`infra.yml`, `batch.yml`, `stream.yml`, `serving.yml`) và chia rõ theo `--profile`:
+`docker-compose.yml` gốc nạp các file con trong `docker/compose/` (`infra.yml`, `batch.yml`, `scheduler.yml`, `stream.yml`, `serving.yml`) và chia rõ theo `--profile`:
 
-### A. Chỉ bật tầng Gold Spark + Dashboard (không bật Kafka / HBase)
-Khi đã có dữ liệu Silver (trên MinIO hoặc tại `data/delta/silver/fact_listen`):
+### A. Xem dữ liệu Gold đã xuất (không bật Kafka / HBase)
+Khi đã có dữ liệu Gold trong MinIO:
 ```powershell
 docker compose --profile gold up -d --build
-docker compose --profile gold logs --tail 20 gold-worker api
+docker compose --profile gold logs --tail 20 api
 ```
-*(Để đọc Silver từ MinIO thay vì thư mục local `data/delta`, đặt `GOLD_SILVER_PATH=s3a://silver/fact_listen` hoặc `SILVER_BASE_PATH=s3://silver` trong `.env`.)*
 
 ### B. Chỉ bật luồng Stream (Speed Layer + API + Dashboard)
-Khởi động `kafka`, `kafka-init`, `redis`, `hbase`, `stream-init`, `spark-speed-layer`, `api`, `dashboard`:
+Khởi động `kafka`, `kafka-init`, `redis`, `redis-speed`, `hbase`, `stream-init`, `spark-speed-layer`, `speed-api`, `api`, `dashboard`:
 ```powershell
 docker compose --profile stream up -d --build
-docker compose --profile stream logs -f spark-speed-layer api
+docker compose --profile stream logs -f spark-speed-layer speed-api
 ```
+Đọc Kafka chung của nhóm qua Tailscale (`SPEED_KAFKA_BOOTSTRAP`, `SPEED_CHECKPOINT`): xem `docs/speed-layer.md`.
 
 ### C. Chỉ bật luồng Batch (Ingestion → Bronze → Silver → Gold + Serving)
-Khởi động `kafka`, `minio`, `redis`, `kafka-init`, `batch-consumer`, `celery-worker`, `celery-silver-worker`, `celery-beat`, `gold-worker`, `api`, `dashboard`:
+Airflow điều phối ingestion, Silver và Gold. Sau khi khởi động, bật DAG `music_batch_hourly` và `music_speed_models_daily` trong giao diện Airflow (mặc định cổng 8082).
 ```powershell
 docker compose --profile batch up -d --build
 ```
@@ -80,6 +82,13 @@ docker compose --profile replay run --rm -e REPLAY_RATE=200 replay
 # Muốn dời mốc thời gian về hiện tại để xem top 5m / 1h:
 docker compose --profile replay run --rm replay python stream/producer/replay_scrobbles.py `
   --bootstrap-servers kafka:9094 --file /app/dataset/sample/scrobbles.jsonl --rate 200 --shift-to-now
+```
+
+Demo thời gian thực bằng dữ liệu **thật** (các lần chạy producer đã lưu ở `data/producer/runs/`, thời điểm dời về hiện tại) và nạp lịch sử từ Bronze:
+```powershell
+docker compose --profile replay run --rm replay-real                 # 5 event/giây; đổi bằng $env:REPLAY_RATE
+python -m stream.tools.fetch_bronze                                  # tải Bronze về data/replay/bronze_team.jsonl
+docker compose --profile replay run --rm replay-bronze
 ```
 
 *(Các dịch vụ cũ `scrobble-producer`, `metadata-worker`, `metadata-sink` được giữ dưới `--profile legacy`, mặc định không bật vì message của producer batch đã kèm sẵn metadata.)*
@@ -123,6 +132,22 @@ python -m api --port 8001
 python -m streamlit run ui/app.py
 ```
 
+### API speed và gợi ý bài nghe tiếp (`http://localhost:8002`)
+
+Service `speed-api` (profile `stream`) đọc Redis của speed và HBase. Gợi ý dựa vào bài user vừa nghe (đồ thị "nghe cùng nhau" cập nhật mỗi micro-batch), rerank bằng điểm BPR/ALS do batch train lúc 02:00 UTC (DAG `music_speed_models_daily`).
+
+```powershell
+Invoke-RestMethod 'http://localhost:8002/users/<user>/analytics?top=10&recent=10'
+Invoke-RestMethod 'http://localhost:8002/global/top?kind=tracks&window=1h&k=10'
+Invoke-RestMethod 'http://localhost:8002/users/<user>/recommendations?k=10'      # rerank=bpr|als|none, rerank_weight=0.3
+Invoke-RestMethod -Method Post -ContentType 'application/json' -Body '{"track_id": "t:..."}' `
+  'http://localhost:8002/users/<user>/recommendations/click'
+# Train ngay, không chờ 02:00
+docker compose exec airflow-scheduler airflow dags trigger music_speed_models_daily
+```
+
+Chi tiết: `docs/speed-layer.md` (speed layer, replay, Kafka chung), `docs/recommendation-current.md` (công thức gợi ý, phạt, đánh giá).
+
 ---
 
 ## 4. Cấu trúc dự án
@@ -130,7 +155,7 @@ python -m streamlit run ui/app.py
 ```text
 common/              Hợp đồng dữ liệu dùng chung: ids, bronze_event, fact_listen, nạp .env (env.py)
 batch/               Pipeline Batch: bronze (producer, consumer), silver (Delta Lake), gold (Spark/Parquet),
-                     datalake (MinIO client), scheduler (Celery Beat & Worker)
+                     datalake (MinIO client), airflow_tasks (tác vụ Airflow)
 stream/              Pipeline Speed: processing (Spark & lõi pipeline), storage (Redis, HBase),
                      producer (replay & legacy), metadata (legacy), bootstrap, tools
 api/                 Điểm khởi chạy API đọc kết quả Batch Gold từ MinIO
@@ -149,7 +174,7 @@ tests/               Bộ unit test và integration test cho cả Batch, Gold, S
 pip install -r requirements/dev.txt
 python -m unittest discover -s tests -t . -v
 
-# Chạy thêm integration test Lua trên Redis thật (db 15):
-docker compose --profile stream up -d redis
+# Chạy thêm integration test Lua trên Redis thật (localhost:6380 db 15, bị xóa sạch):
+docker compose --profile stream up -d redis-speed
 python -m unittest tests.test_integration_redis -v
 ```

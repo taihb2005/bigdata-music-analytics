@@ -32,6 +32,7 @@ x-airflow-common: &airflow-common
     - ./airflow/plugins:/opt/airflow/plugins
     - ./common:/opt/airflow/app/common:ro
     - ./batch:/opt/airflow/app/batch:ro
+    - ./stream:/opt/airflow/app/stream:ro
     - ./data/producer:/opt/airflow/data/producer
     - ./data/delta:/opt/airflow/data/delta
     - ./dataset/users:/opt/airflow/app/dataset/users:ro
@@ -242,3 +243,5 @@ services:
         condition: service_completed_successfully
       minio:
         condition: service_started
+      redis-speed:
+        condition: service_healthy

@@ -4,6 +4,8 @@ Schema gốc: batch/bronze/producer/schema.py; hợp đồng giữa hai nhóm: d
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -85,3 +87,52 @@ def ingested_epoch(event: dict[str, Any]) -> int | None:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     return int(moment.timestamp())
+
+
+def bronze_event_id(username: str, scrobble: dict[str, Any]) -> str:
+    """event_id của message batch, cùng công thức với event_identity trong batch/bronze/producer/schema.py.
+
+    Speed giữ bản sao ở đây (image của speed không chứa code batch); tests/test_sample_events.py so với
+    hàm gốc của batch để hai bên không lệch nhau.
+    """
+    parts = [
+        username.casefold(),
+        int(_dict(scrobble.get("date")).get("uts")),
+        _dict(scrobble.get("artist")).get("name"),
+        scrobble.get("name"),
+        _dict(scrobble.get("album")).get("name"),
+    ]
+    digest = hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return "lastfm:" + digest
+
+
+def _pick(value: Any, keys: tuple[str, ...]) -> dict[str, Any]:
+    source = _dict(value)
+    return {key: source.get(key) for key in keys if key in source}
+
+
+def slim_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Bản thu gọn của message batch: chỉ các trường speed đọc (spark_speed_layer.bronze_event_schema).
+
+    Bỏ wiki, bio, danh sách bài của album, nghệ sĩ tương tự... (phần lớn của ~13 KB mỗi message) để replay
+    lịch sử nhẹ hơn nhiều lần. event_id giữ nguyên nên khử trùng vẫn khớp với message gốc.
+    """
+    scrobble = _dict(event.get("scrobble_event"))
+    slim = {key: event[key] for key in ("schema_version", "event_id", "source", "trigger_time", "ingested_at")
+            if key in event}
+    slim["scrobble_event"] = {
+        **_pick(scrobble, ("name", "mbid", "loved", "image")),
+        "date": _pick(scrobble.get("date"), ("uts", "text")),
+        "artist": _pick(scrobble.get("artist"), ("name", "mbid")),
+        "album": _pick(scrobble.get("album"), ("name", "mbid")),
+    }
+    slim["user_profile"] = _pick(event.get("user_profile"), ("name", "country"))
+    track = _dict(event.get("track_metadata"))
+    slim["track_metadata"] = {"duration": track.get("duration"),
+                              "toptags": {"tag": _tag_entries(track.get("toptags"))}}
+    slim["artist_metadata"] = {"tags": {"tag": _tag_entries(_dict(event.get("artist_metadata")).get("tags"))}}
+    return slim
+
+
+def _tag_entries(block: Any) -> list[dict[str, Any]]:
+    return [{"name": name} for name in _tag_names(block)]

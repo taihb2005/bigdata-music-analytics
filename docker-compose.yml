@@ -35,6 +35,7 @@ volumes:
     name: batch_minio_data
   redis_data:
   airflow_postgres_data:
+  redis_speed_data:
   hbase_data_v2:
   hbase_zk:
   spark_notebook:

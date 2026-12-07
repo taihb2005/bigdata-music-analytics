@@ -13,14 +13,14 @@ services:
     env_file:
       - .env
     environment:
-      REDIS_URL: redis://redis:6379/${STREAM_REDIS_DB:-2}
+      REDIS_URL: redis://redis-speed:6379/0
       HBASE_HOST: hbase
     command:
       - python
       - -m
       - api.server
       - --redis-url
-      - redis://redis:6379/${STREAM_REDIS_DB:-2}
+      - redis://redis-speed:6379/0
       - --hbase-host
       - hbase
     ports:
@@ -29,7 +29,7 @@ services:
       minio:
         condition: service_started
         required: false
-      redis:
+      redis-speed:
         condition: service_healthy
         required: false
       stream-init:

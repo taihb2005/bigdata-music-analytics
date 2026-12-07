@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from stream.api.server import AnalyticsReader, ApiError, PooledHBaseReader
@@ -57,6 +57,37 @@ class RedisTtlTests(unittest.TestCase):
         self.assertEqual(read_user_analytics(redis, "ALICE")["summary"]["play_count"], "2")
         self.assertEqual(len(store.recent_events("aLiCe", 10)), 2)
         self.assertEqual(event_row_key(make_event(user="Alice")), event_row_key(make_event(user="alice")))
+
+    def test_analytics_scope_labels_cumulative_stats_as_recent_with_earliest_listen(self) -> None:
+        redis = FakeRedis()
+        store = HBaseStore(connection=FakeConnection())
+        # Event đến lệch thứ tự: bài nghe sớm nhất (NOW - 500) được xử lý sau cùng.
+        run([make_event(uts=NOW - 50), make_event(track="B", uts=NOW - 10)], store, redis)
+        run([make_event(track="C", uts=NOW - 500)], store, redis)
+        analytics = read_user_analytics(redis, "alice")
+        scope = analytics["scope"]
+        self.assertEqual(scope["label"], "gần đây")
+        self.assertEqual(scope["retention_days"], 90)
+        self.assertEqual(analytics["summary"]["first_played_epoch"], str(NOW - 500))
+        self.assertEqual(scope["since"], datetime.fromtimestamp(NOW - 500, tz=timezone.utc).isoformat())
+        self.assertIn("Không phải số liệu toàn thời gian", scope["description"])
+
+    def test_analytics_scope_without_first_played_fields_has_unknown_start(self) -> None:
+        redis = FakeRedis()
+        redis.hset("analytics:v2:user:old:summary", mapping={"play_count": "3", "last_played_at": "2026-11-01T00:00:00+00:00"})
+        scope = read_user_analytics(redis, "old")["scope"]
+        self.assertIsNone(scope["since"])
+        self.assertEqual(scope["until"], "2026-11-01T00:00:00+00:00")
+
+    def test_existing_summary_does_not_take_a_new_listen_as_its_start(self) -> None:
+        redis = FakeRedis()
+        # Summary có từ trước bản ghi mốc: lượt nghe mới không được coi là mốc bắt đầu (số liệu cũ đã cộng dồn).
+        redis.hset("analytics:v2:user:alice:summary", mapping={"play_count": "7"})
+        run([make_event(uts=NOW - 50)], HBaseStore(connection=FakeConnection()), redis)
+        analytics = read_user_analytics(redis, "alice")
+        self.assertEqual(analytics["summary"]["play_count"], "8")
+        self.assertNotIn("first_played_epoch", analytics["summary"])
+        self.assertIsNone(analytics["scope"]["since"])
 
 
 class GlobalTopTests(unittest.TestCase):
@@ -248,6 +279,41 @@ class ApiHBaseTests(unittest.TestCase):
                 return Ctx()
 
         self.assertEqual(len(PooledHBaseReader(FlakyPool()).recent_events("alice", 5)), 1)
+
+    def test_pool_created_lazily_recovers_when_hbase_comes_up_after_api(self) -> None:
+        conn = FakeConnection()
+        HBaseStore(connection=conn).put_scrobble_event(make_event())
+
+        class Pool:
+            def connection(self):
+                class Ctx:
+                    def __enter__(self):
+                        return conn
+
+                    def __exit__(self, *exc):
+                        return False
+                return Ctx()
+
+        hbase_up = {"value": False}
+        created = []
+
+        def factory():
+            # happybase.ConnectionPool kết nối thử ngay khi tạo: HBase chưa lên thì ném lỗi.
+            if not hbase_up["value"]:
+                raise ConnectionRefusedError("Could not connect to ('hbase', 9090)")
+            created.append(1)
+            return Pool()
+
+        reader = AnalyticsReader(FakeRedis(), PooledHBaseReader(factory=factory))
+        self.assertFalse(reader.route("/health", {})["hbase"])
+        with self.assertRaises(ApiError) as ctx:
+            reader.route("/users/alice/events", {})
+        self.assertEqual(ctx.exception.status, 503)
+
+        hbase_up["value"] = True
+        self.assertTrue(reader.route("/health", {})["hbase"])
+        self.assertEqual(len(reader.route("/users/alice/events", {})["events"]), 1)
+        self.assertEqual(len(created), 1)  # tạo pool một lần rồi dùng lại
 
     def test_hbase_error_is_503(self) -> None:
         class Broken:

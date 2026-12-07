@@ -7,11 +7,13 @@ from common.bronze_event import (
     DEMO_TOPIC,
     MAX_TAGS,
     adapt_event,
+    bronze_event_id,
     embedded_duration_ms,
     embedded_tags,
     event_username,
     ingested_epoch,
     is_bronze_event,
+    slim_event,
 )
 
 __all__ = [
@@ -20,9 +22,11 @@ __all__ = [
     "DEMO_TOPIC",
     "MAX_TAGS",
     "adapt_event",
+    "bronze_event_id",
     "embedded_duration_ms",
     "embedded_tags",
     "event_username",
     "ingested_epoch",
     "is_bronze_event",
+    "slim_event",
 ]

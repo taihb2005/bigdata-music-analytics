@@ -66,7 +66,9 @@ class FakeRedis:
 
     def exists(self, key):
         self._check()
-        return 1 if self._alive(key) else 0
+        # Như Redis thật: EXISTS đúng với mọi kiểu khóa (chuỗi, hash, zset, list).
+        alive = self._alive(key) or bool(self.hashes.get(key)) or bool(self.zsets.get(key)) or bool(self.lists.get(key))
+        return 1 if alive else 0
 
     def expire(self, key, seconds):
         self.expires[key] = self.now + seconds
@@ -75,12 +77,16 @@ class FakeRedis:
     def hincrby(self, key, field, amount=1):
         bucket = self.hashes.setdefault(key, {})
         bucket[field] = str(int(bucket.get(field, "0")) + int(amount))
+        return int(bucket[field])
 
     def hset(self, key, mapping=None, **kwargs):
         self.hashes.setdefault(key, {}).update({k: str(v) for k, v in (mapping or kwargs).items()})
 
     def hgetall(self, key):
         return dict(self.hashes.get(key, {}))
+
+    def hget(self, key, field):
+        return self.hashes.get(key, {}).get(field)
 
     # ---- zset / list ----
     def zincrby(self, key, amount, member):
@@ -97,6 +103,34 @@ class FakeRedis:
         for member, score in mapping.items():
             if not gt or member not in bucket or score > bucket[member]:
                 bucket[member] = score
+
+    def zrangebyscore(self, key, low, high, withscores=False):
+        items = sorted(((m, s) for m, s in self.zsets.get(key, {}).items() if float(low) <= s <= float(high)),
+                       key=lambda kv: (kv[1], kv[0]))
+        return items if withscores else [m for m, _ in items]
+
+    def zremrangebyrank(self, key, start, end):
+        """Xóa theo thứ hạng TĂNG dần (như Redis); chỉ số âm tính từ cuối."""
+        items = sorted(self.zsets.get(key, {}).items(), key=lambda kv: (kv[1], kv[0]))
+        n = len(items)
+        start, end = (start + n if start < 0 else start), (end + n if end < 0 else end)
+        if n == 0 or start > end or start >= n or end < 0:
+            return 0
+        drop = items[max(0, start):min(n - 1, end) + 1]
+        for member, _ in drop:
+            del self.zsets[key][member]
+        return len(drop)
+
+    def zremrangebyscore(self, key, low, high):
+        bucket = self.zsets.get(key, {})
+        drop = [m for m, s in bucket.items() if float(low) <= s <= float(high)]
+        for member in drop:
+            del bucket[member]
+        return len(drop)
+
+    def zrem(self, key, *members):
+        bucket = self.zsets.get(key, {})
+        return sum(bucket.pop(member, None) is not None for member in members)
 
     def zscore(self, key, member):
         return self.zsets.get(key, {}).get(member)
@@ -172,11 +206,14 @@ def emulate_update_lua(r: FakeRedis, keys, args) -> int:
         return 0
     ttl = int(args[0])
     r.set(keys[0], "1", ex=ttl if ttl > 0 else None)
-    r.hincrby(keys[1], "play_count", 1)
+    plays = r.hincrby(keys[1], "play_count", 1)
     r.hincrby(keys[1], "loved_count", args[1])
     r.hincrby(keys[1], "listening_ms", args[2])
     r.hset(keys[1], mapping={"last_event_id": args[3], "last_played_at": args[4], "last_track": args[5],
                              "last_artist": args[6], "last_album": args[7], "updated_at": args[8]})
+    first = r.hget(keys[1], "first_played_epoch")
+    if (first is not None and int(args[15]) < int(first)) or (first is None and int(plays) == 1):
+        r.hset(keys[1], mapping={"first_played_epoch": args[15], "first_played_at": args[4]})
     r.zincrby(keys[2], 1, args[11])
     r.zincrby(keys[3], 1, args[6])
     if args[7] != "":
