@@ -12,6 +12,10 @@ x-airflow-common: &airflow-common
   environment: &airflow-common-env
     AIRFLOW__CORE__EXECUTOR: CeleryExecutor
     AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__CORE__HOSTNAME_CALLABLE: socket.gethostname
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY}
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_POSTGRES_USER}:${AIRFLOW_POSTGRES_PASSWORD}@airflow-postgres/${AIRFLOW_POSTGRES_DB}
     AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://${AIRFLOW_POSTGRES_USER}:${AIRFLOW_POSTGRES_PASSWORD}@airflow-postgres/${AIRFLOW_POSTGRES_DB}
     AIRFLOW__CELERY__BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
@@ -43,6 +47,8 @@ x-airflow-common: &airflow-common
     - ./airflow/logs:/opt/airflow/logs
     - ./airflow/config:/opt/airflow/config
     - ./airflow/plugins:/opt/airflow/plugins
+    - ./common:/opt/airflow/app/common
+    - ./batch:/opt/airflow/app/batch
     - ./data/producer:/app/output
     - ./data/delta:/app/data/delta
     - ./dataset/users:/app/dataset/users:ro
@@ -103,8 +109,8 @@ services:
   airflow-apiserver:
     <<: *airflow-common
     container_name: airflow_apiserver
+    hostname: airflow_apiserver
     command: api-server
-    mem_limit: ${AIRFLOW_APISERVER_MEM_LIMIT:-640m}
     environment:
       <<: *airflow-common-env
       AIRFLOW__API__WORKERS: "1"
@@ -114,9 +120,9 @@ services:
       test:
         ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
       interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
+      timeout: 25s
+      retries: 8
+      start_period: 90s
     restart: always
     depends_on:
       <<: *airflow-common-depends-on
@@ -126,17 +132,17 @@ services:
   airflow-scheduler:
     <<: *airflow-common
     container_name: airflow_scheduler
+    hostname: airflow_scheduler
     command: scheduler
-    mem_limit: ${AIRFLOW_SCHEDULER_MEM_LIMIT:-512m}
     environment:
       <<: *airflow-common-env
       AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
       interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
+      timeout: 25s
+      retries: 8
+      start_period: 90s
     restart: always
     depends_on:
       <<: *airflow-common-depends-on
@@ -146,6 +152,7 @@ services:
   airflow-dag-processor:
     <<: *airflow-common
     container_name: airflow_dag_processor
+    hostname: airflow_dag_processor
     command: dag-processor
     mem_limit: ${AIRFLOW_DAG_PROCESSOR_MEM_LIMIT:-384m}
     environment:
@@ -157,10 +164,10 @@ services:
           "CMD-SHELL",
           'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"',
         ]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
+      interval: 60s
+      timeout: 30s
+      retries: 10
+      start_period: 120s
     restart: always
     depends_on:
       <<: *airflow-common-depends-on
@@ -170,18 +177,18 @@ services:
   airflow-triggerer:
     <<: *airflow-common
     container_name: airflow_triggerer
+    hostname: airflow_triggerer
     command: triggerer
-    mem_limit: ${AIRFLOW_TRIGGERER_MEM_LIMIT:-256m}
     healthcheck:
       test:
         [
           "CMD-SHELL",
           'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"',
         ]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
+      interval: 120s
+      timeout: 120s
+      retries: 8
+      start_period: 120s
     restart: always
     depends_on:
       <<: *airflow-common-depends-on
@@ -191,7 +198,7 @@ services:
   airflow-worker:
     <<: *airflow-common
     container_name: airflow_worker
-    mem_limit: ${AIRFLOW_WORKER_MEM_LIMIT:-640m}
+    hostname: airflow_worker
     command:
       [
         "celery",
@@ -205,10 +212,10 @@ services:
       test:
         - "CMD-SHELL"
         - 'celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}" || celery --app airflow.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}"'
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
+      interval: 120s
+      timeout: 120s
+      retries: 8
+      start_period: 120s
     environment:
       <<: *airflow-common-env
       DUMB_INIT_SETSID: "0"
@@ -225,6 +232,7 @@ services:
   airflow-spark-worker:
     <<: *airflow-common
     container_name: airflow_spark_worker
+    hostname: airflow_spark_worker
     command: ["celery", "worker", "-q", "silver,gold", "--concurrency", "1"]
     mem_limit: ${SPARK_WORKER_MEM_LIMIT:-2560m}
     memswap_limit: ${SPARK_WORKER_MEM_LIMIT:-2560m}
@@ -232,10 +240,10 @@ services:
       test:
         - "CMD-SHELL"
         - 'celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}" || celery --app airflow.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}"'
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
+      interval: 60s
+      timeout: 30s
+      retries: 8
+      start_period: 90s
     environment:
       <<: *airflow-common-env
       DUMB_INIT_SETSID: "0"

@@ -80,7 +80,10 @@ def _align_df_to_table(df, table_name: str):
                 expr = F.coalesce(c.cast("boolean"), F.lit(False))
             elif col_spec.dtype == "array<string>":
                 empty_arr = F.array().cast(ArrayType(StringType(), containsNull=False))
-                expr = F.coalesce(c, empty_arr)
+                expr = F.transform(
+                    F.filter(F.coalesce(c, empty_arr), lambda x: x.isNotNull()),
+                    lambda x: F.coalesce(x.cast("string"), F.lit("")),
+                )
             elif col_spec.dtype == "array<struct{artist_id;artist_name}>":
                 arr_type = ArrayType(
                     StructType(
@@ -91,7 +94,13 @@ def _align_df_to_table(df, table_name: str):
                     ),
                     containsNull=False,
                 )
-                expr = F.coalesce(c, F.array().cast(arr_type))
+                expr = F.transform(
+                    F.filter(F.coalesce(c, F.array().cast(arr_type)), lambda x: x.isNotNull()),
+                    lambda x: F.struct(
+                        F.coalesce(x.getField("artist_id").cast("string"), F.lit("")).alias("artist_id"),
+                        F.coalesce(x.getField("artist_name").cast("string"), F.lit("")).alias("artist_name"),
+                    ),
+                )
             else:
                 expr = c
         else:
