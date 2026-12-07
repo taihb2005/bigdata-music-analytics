@@ -1,10 +1,112 @@
 """Shared Spark 3.5.x + Delta Lake 3.3.3 runtime with strict internal memory limits."""
 from __future__ import annotations
 
+import gc
+import logging
 import os
 from pathlib import Path
+import sys
 
 from batch.common.config import BatchSparkConfig, load_env
+
+logger = logging.getLogger("batch.common.spark")
+
+
+def stop_all_sessions(spark=None, *, shutdown_jvm: bool = True) -> None:
+    """Dừng toàn bộ SparkSession / SparkContext và thu hồi RAM JVM."""
+    try:
+        from pyspark import SparkContext
+        from pyspark.sql import SparkSession
+    except ImportError:
+        gc.collect()
+        return
+
+    candidates = []
+    seen_ids: set[int] = set()
+
+    def _add(obj) -> None:
+        if obj is not None and id(obj) not in seen_ids:
+            seen_ids.add(id(obj))
+            candidates.append(obj)
+
+    _add(spark)
+    try:
+        _add(SparkSession.getActiveSession())
+    except Exception:  # noqa: BLE001
+        pass
+    _add(getattr(SparkSession, "_instantiatedSession", None))
+    _add(getattr(SparkSession, "_defaultSession", None))
+
+    for sess in candidates:
+        try:
+            catalog = getattr(sess, "catalog", None)
+            if catalog is not None:
+                catalog.clearCache()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            sess.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Ignoring error stopping SparkSession: %s", exc)
+
+    active_sc = getattr(SparkContext, "_active_spark_context", None)
+    if active_sc is not None:
+        try:
+            active_sc.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Ignoring error stopping SparkContext: %s", exc)
+
+    active_local = getattr(SparkSession, "_activeSession", None)
+    if active_local is not None and hasattr(active_local, "session"):
+        try:
+            active_local.session = None
+        except Exception:  # noqa: BLE001
+            pass
+
+    for attr in ("_instantiatedSession", "_defaultSession"):
+        if hasattr(SparkSession, attr):
+            try:
+                setattr(SparkSession, attr, None)
+            except Exception:  # noqa: BLE001
+                pass
+
+    if hasattr(SparkContext, "_active_spark_context"):
+        try:
+            SparkContext._active_spark_context = None
+        except Exception:  # noqa: BLE001
+            pass
+
+    if shutdown_jvm:
+        gateway = getattr(SparkContext, "_gateway", None)
+        if gateway is not None:
+            proc = getattr(gateway, "proc", None)
+            try:
+                gateway.shutdown()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Ignoring error shutting down Py4J gateway: %s", exc)
+
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            try:
+                SparkContext._gateway = None
+            except Exception:  # noqa: BLE001
+                pass
+
+        if hasattr(SparkContext, "_jvm"):
+            try:
+                SparkContext._jvm = None
+            except Exception:  # noqa: BLE001
+                pass
+
+    gc.collect()
 
 
 def spark_uri(path: str | Path) -> str:

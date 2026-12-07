@@ -9,12 +9,14 @@ import logging
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from batch.common.config import BatchSilverConfig
 from batch.common.spark import session as spark_session
-from batch.common.spark import spark_uri
+from batch.common.spark import spark_uri, stop_all_sessions
 from batch.datalake.storage import MinioStorageClient
 from batch.silver.deduplicator import DIM_OPTIONAL_FIELDS
+from batch.silver.delta_writer import has_local_files_older_than
 from batch.silver.schemas import (
     ALL_TABLE_SPECS,
     QUALITY_TABLE_SPECS,
@@ -26,13 +28,20 @@ from batch.silver.schemas import (
 logger = logging.getLogger("batch.silver.spark_delta_writer")
 
 
-def _join_table_uri(base_path: str | Path, table_name: str) -> str:
+def _join_table_uri(base_path: str | Path, table_name: str, *, create_dir: bool = True) -> str:
     base_str = str(base_path).rstrip("/\\")
     if base_str.startswith(("s3://", "s3a://")):
         return f"{spark_uri(base_str)}/{table_name}"
     path = Path(base_str) / table_name
-    path.mkdir(parents=True, exist_ok=True)
+    if create_dir:
+        path.mkdir(parents=True, exist_ok=True)
     return path.resolve().as_uri()
+
+
+def _local_dir_from_uri(uri: str) -> Path | None:
+    if not uri.startswith("file://"):
+        return None
+    return Path(url2pathname(urlparse(uri).path))
 
 
 def _strip_table_uri_prefix(candidate_path: str, table_uri: str) -> str:
@@ -150,10 +159,9 @@ class SparkDeltaLakeManager:
     def close(self) -> None:
         """Giải phóng SparkSession (và toàn bộ RAM JVM) nếu phiên do manager này khởi tạo."""
         if self._spark is not None and self._owns_spark:
-            try:
-                self._spark.stop()
-            finally:
-                self._spark = None
+            spark_ref = self._spark
+            self._spark = None
+            stop_all_sessions(spark_ref, shutdown_jvm=True)
 
     def _ensure_s3_bucket(self, uri: str) -> None:
         if not uri.startswith("s3a://"):
@@ -170,12 +178,12 @@ class SparkDeltaLakeManager:
         client.ensure_bucket(bucket)
         self._ensured_buckets.add(bucket)
 
-    def table_uri(self, table_name: str, is_demo: bool = False) -> str:
+    def table_uri(self, table_name: str, is_demo: bool = False, *, create_dir: bool = True) -> str:
         if table_name in SILVER_TABLE_SPECS:
             base = self.config.demo_silver_base_path if is_demo else self.config.silver_base_path
-            return _join_table_uri(base, table_name)
+            return _join_table_uri(base, table_name, create_dir=create_dir)
         if table_name in QUALITY_TABLE_SPECS:
-            return _join_table_uri(self.config.quality_base_path, table_name)
+            return _join_table_uri(self.config.quality_base_path, table_name, create_dir=create_dir)
         raise ValueError(f"Unknown table name: {table_name}")
 
     def _is_delta_table(self, uri: str) -> bool:
@@ -234,7 +242,7 @@ class SparkDeltaLakeManager:
             part = ["listened_date"] if (tname == "fact_listen" and self.config.partition_fact_by_date) else None
             self._overwrite_empty(tname, is_demo=False, partition_by=part)
 
-            demo_uri = self.table_uri(tname, is_demo=True)
+            demo_uri = self.table_uri(tname, is_demo=True, create_dir=False)
             if self._is_delta_table(demo_uri):
                 self._overwrite_empty(tname, is_demo=True, partition_by=part)
 
@@ -252,7 +260,7 @@ class SparkDeltaLakeManager:
 
     def read_rows(self, table_name: str, is_demo: bool = False) -> list[dict[str, Any]]:
         """Đọc các dòng của một bảng Delta thành danh sách dict (chỉ dùng cho inspect/test nhỏ)."""
-        uri = self.table_uri(table_name, is_demo=is_demo)
+        uri = self.table_uri(table_name, is_demo=is_demo, create_dir=False)
         if not self._is_delta_table(uri):
             return []
         df = self._get_spark().read.format("delta").load(uri)
@@ -262,7 +270,7 @@ class SparkDeltaLakeManager:
         """Đọc tập khóa (pipeline_version, source_uri, object_version) đã hoàn tất (status='succeeded')."""
         from pyspark.sql import functions as F
 
-        uri = self.table_uri("processed_files", is_demo=False)
+        uri = self.table_uri("processed_files", is_demo=False, create_dir=False)
         if not self._is_delta_table(uri):
             return set()
         df = (
@@ -562,7 +570,13 @@ class SparkDeltaLakeManager:
         if int(retention_hours) < 0:
             raise ValueError("retention_hours must be >= 0")
 
-        uri = self.table_uri(table_name, is_demo=is_demo)
+        uri = self.table_uri(table_name, is_demo=is_demo, create_dir=False)
+        local_dir = _local_dir_from_uri(uri)
+        if local_dir is not None:
+            if not (local_dir / "_delta_log").is_dir():
+                return []
+            if not has_local_files_older_than(local_dir, int(retention_hours)):
+                return []
         if not self._is_delta_table(uri):
             return []
 
@@ -607,17 +621,23 @@ class SparkDeltaLakeManager:
             total_deleted += len(deleted)
 
         if include_demo:
-            for tname in SILVER_TABLE_SPECS:
-                demo_uri = self.table_uri(tname, is_demo=True)
-                if self._is_delta_table(demo_uri):
-                    deleted_demo = self.vacuum_table(
-                        tname,
-                        retention_hours=eff_retention,
-                        dry_run=dry_run,
-                        is_demo=True,
-                    )
-                    tables_report[f"demo/{tname}"] = deleted_demo
-                    total_deleted += len(deleted_demo)
+            demo_base = str(self.config.demo_silver_base_path)
+            has_demo_root = demo_base.startswith(("s3://", "s3a://")) or Path(demo_base).is_dir()
+            if has_demo_root:
+                for tname in SILVER_TABLE_SPECS:
+                    demo_uri = self.table_uri(tname, is_demo=True, create_dir=False)
+                    local_demo_dir = _local_dir_from_uri(demo_uri)
+                    if local_demo_dir is not None and not (local_demo_dir / "_delta_log").is_dir():
+                        continue
+                    if self._is_delta_table(demo_uri):
+                        deleted_demo = self.vacuum_table(
+                            tname,
+                            retention_hours=eff_retention,
+                            dry_run=dry_run,
+                            is_demo=True,
+                        )
+                        tables_report[f"demo/{tname}"] = deleted_demo
+                        total_deleted += len(deleted_demo)
 
         if include_quality:
             for tname in QUALITY_TABLE_SPECS:

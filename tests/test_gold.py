@@ -222,3 +222,114 @@ class BatchGoldTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate events"):
             refresh(self.store)
         self.assertEqual(self.store.latest()["source"]["rows"], 10)
+
+
+class GoldSparkOptimizationTests(unittest.TestCase):
+    def test_gold_spark_refresh_fast_skips_unchanged_without_starting_spark(self):
+        from batch.gold.spark_job import PIPELINE_VERSION, refresh as spark_refresh
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            silver = str(base / "silver")
+            table = pa.table({
+                "event_id": ["e1"],
+                "user_id": ["alice"],
+                "listened_at": [int(datetime(2025, 1, 6, tzinfo=timezone.utc).timestamp())],
+            })
+            write_deltalake(silver, table)
+            from deltalake import DeltaTable as RsDeltaTable
+
+            dt = RsDeltaTable(silver)
+            cfg = Settings("localhost:9000", False, "test", "test", (base / "gold").as_posix(), "batch", silver)
+            store = GoldStore(cfg)
+            store.client = DiskObjects()
+            store.filesystem = fs.LocalFileSystem()
+            store.ensure_bucket()
+            run_id = "20260101T000000000000Z_abcdef12"
+            Path(store.bucket, store.key(run_id, "")).mkdir(parents=True, exist_ok=True)
+            store.commit({
+                "status": "succeeded",
+                "run_id": run_id,
+                "pipeline_version": PIPELINE_VERSION,
+                "source": {"path": silver, "format": "delta", "version": dt.version(), "id": dt.metadata().id},
+                "tables": {t: {"rows": 0} for t in TABLES},
+            })
+
+            with patch("batch.gold.spark_job.session", side_effect=AssertionError("Spark must not start when unchanged")):
+                res = spark_refresh(store)
+
+            self.assertEqual(res["status"], "unchanged")
+            self.assertEqual(res["run_id"], run_id)
+            self.assertEqual(res["version"], dt.version())
+
+    def test_run_once_all_closes_spark_between_analytics_and_als(self):
+        from batch.gold.__main__ import run_once
+
+        events: list[str] = []
+        fake_holder = SimpleNamespace(
+            get=lambda: events.append("get") or "fake_spark",
+            close=lambda: events.append("close"),
+        )
+        with patch("batch.gold.spark.engine", return_value="spark"), \
+             patch("batch.gold.__main__.refresh_analytics", side_effect=lambda *_a, **_kw: events.append("analytics") or {"status": "published"}), \
+             patch("batch.gold.__main__._run_als_refresh", side_effect=lambda *_a, **_kw: events.append("als") or {"status": "succeeded"}):
+            res = run_once("all", SimpleNamespace(), SimpleNamespace(), fake_holder, SimpleNamespace())
+
+        self.assertEqual(res["analytics"], {"status": "published"})
+        self.assertEqual(res["recommendations"], {"status": "succeeded"})
+        self.assertEqual(events, ["get", "analytics", "close", "get", "als", "close"])
+
+    def test_stop_all_sessions_stops_session_and_shuts_down_gateway(self):
+        import sys
+        from types import ModuleType
+        from batch.common.spark import stop_all_sessions
+
+        fake_sess = SimpleNamespace(
+            catalog=SimpleNamespace(clearCache=lambda: None),
+            stop=unittest.mock.Mock(),
+        )
+        fake_sc = SimpleNamespace(stop=unittest.mock.Mock())
+        fake_gw = SimpleNamespace(shutdown=unittest.mock.Mock())
+
+        class FakeSparkSession:
+            _activeSession = fake_sess
+            _instantiatedSession = fake_sess
+            _defaultSession = fake_sess
+
+            @classmethod
+            def getActiveSession(cls):
+                return cls._activeSession
+
+        class FakeSparkContext:
+            _active_spark_context = fake_sc
+            _gateway = fake_gw
+            _jvm = object()
+
+        fake_pyspark = ModuleType("pyspark")
+        fake_pyspark.SparkContext = FakeSparkContext
+        fake_pyspark_sql = ModuleType("pyspark.sql")
+        fake_pyspark_sql.SparkSession = FakeSparkSession
+
+        with patch.dict(sys.modules, {"pyspark": fake_pyspark, "pyspark.sql": fake_pyspark_sql}):
+            stop_all_sessions(fake_sess, shutdown_jvm=True)
+
+        fake_sess.stop.assert_called_once_with()
+        fake_sc.stop.assert_called_once_with()
+        fake_gw.shutdown.assert_called_once_with()
+        self.assertIsNone(FakeSparkSession._activeSession)
+        self.assertIsNone(FakeSparkSession._instantiatedSession)
+        self.assertIsNone(FakeSparkContext._active_spark_context)
+        self.assertIsNone(FakeSparkContext._gateway)
+        self.assertIsNone(FakeSparkContext._jvm)
+
+    def test_spark_analytics_queries_avoid_self_join_and_unpartitioned_windows(self):
+        from batch.gold import spark_analytics
+
+        self.assertIn("array_sort(tags)", spark_analytics.QUERIES["genre_pairs"])
+        self.assertNotIn("genre_events a JOIN genre_events b", spark_analytics.QUERIES["genre_pairs"])
+        self.assertIn("user_weekday_hour", spark_analytics.QUERIES["hour_distribution"])
+        self.assertIn("BROADCAST(user_totals)", spark_analytics.QUERIES["hour_distribution"])
+        self.assertIn("top_genre_time", spark_analytics.QUERIES["genre_by_hour"])
+        self.assertIn("BROADCAST(a, b)", spark_analytics.QUERIES["genre_similarity"])
+        src = Path(spark_analytics.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("OVER (ORDER BY", src)

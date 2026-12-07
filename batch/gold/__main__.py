@@ -7,7 +7,7 @@ import logging
 from common.env import load_env as load_dotenv
 
 from batch.common.config import AlsConfig
-from .als_job import purge_legacy_knn_tables, refresh_als_recommendations
+from .als_job import refresh_als_recommendations
 from .catalog import Settings
 from .job import refresh as refresh_analytics
 from .parquet import GoldStore
@@ -35,11 +35,12 @@ class SharedSparkHolder:
         return self._spark
 
     def close(self) -> None:
-        if self._spark is not None:
-            try:
-                self._spark.stop()
-            finally:
-                self._spark = None
+        from .spark import stop_all_sessions
+
+        spark_ref = self._spark
+        self._spark = None
+        if spark_ref is not None:
+            stop_all_sessions(spark_ref, shutdown_jvm=True)
 
 
 def _run_als_refresh(als_settings: Settings, spark, config: AlsConfig | None, *, force: bool = False):
@@ -59,23 +60,30 @@ def run_once(
 
     results: dict[str, object] = {}
     if target in ("all", "analytics") and analytics_store is not None:
-        spark = spark_holder.get() if engine() == "spark" else None
-        results["analytics"] = refresh_analytics(analytics_store, spark=spark)
+        try:
+            spark = spark_holder.get() if engine() == "spark" else None
+            results["analytics"] = refresh_analytics(analytics_store, spark=spark)
+        finally:
+            if target == "all":
+                # Đóng hoàn toàn SparkSession/JVM của job analytics trước khi chạy ALS
+                spark_holder.close()
 
     if target in ("all", "als") and als_settings is not None:
-        results["recommendations"] = _run_als_refresh(
-            als_settings,
-            spark=spark_holder.get(),
-            config=als_cfg,
-            force=force,
-        )
+        try:
+            results["recommendations"] = _run_als_refresh(
+                als_settings,
+                spark=spark_holder.get(),
+                config=als_cfg,
+                force=force,
+            )
+        finally:
+            spark_holder.close()
     return results
 
 
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "purge-knn"))
     parser.add_argument(
         "--target",
         choices=("all", "analytics", "als"),
@@ -90,11 +98,6 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-
-    if args.command == "purge-knn":
-        summary = purge_legacy_knn_tables(Settings.for_als_recommendations())
-        logging.info("Purged legacy Item-KNN Gold tables: %s", summary)
-        return
 
     base_settings = Settings.from_env()
     analytics_store = GoldStore(base_settings) if args.target in ("all", "analytics") else None

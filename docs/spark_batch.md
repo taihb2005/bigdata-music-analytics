@@ -37,6 +37,8 @@ Toàn bộ luồng xử lý Batch nặng (**Silver làm sạch + Delta VACUUM + 
 ```bash
 docker compose --profile batch build airflow-spark-worker
 docker run --rm --memory=2560m --memory-swap=2560m \
+  -v "${PWD}/common:/opt/airflow/app/common:ro" \
+  -v "${PWD}/batch:/opt/airflow/app/batch:ro" \
   -v "${PWD}/tests:/opt/airflow/app/tests:ro" \
   -e RUN_BATCH_SPARK_TEST=1 \
   -e BATCH_SPARK_DRIVER_MEMORY=1024m \

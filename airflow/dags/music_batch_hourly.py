@@ -1,4 +1,4 @@
-"""Airflow DAG: Hourly Batch Pipeline (Producer -> Kafka -> Bronze -> Silver -> Vacuum -> Gold)."""
+"""Airflow DAG: Hourly Batch Pipeline (Producer -> Kafka -> Bronze -> Silver -> Gold -> Vacuum)."""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -32,7 +32,7 @@ def _resolve_trigger_time() -> int:
 
 @dag(
     dag_id="music_batch_hourly",
-    description="Hourly Last.fm batch ingestion, Kafka drain to Bronze, Silver Delta Lake cleaning, and Gold analytics refresh (UTC).",
+    description="Hourly Last.fm batch ingestion, Kafka drain to Bronze, Silver Delta Lake cleaning, Gold analytics refresh, and delta-rs VACUUM (UTC).",
     schedule="0 * * * *",
     start_date=pendulum.datetime(2026, 1, 1, tz="UTC"),
     catchup=False,
@@ -77,7 +77,7 @@ def music_batch_hourly():
     vacuumed = vacuum_silver_tables_task()
     gold = gold_analytics_refresh_task()
 
-    ingested >> drained >> silver >> vacuumed >> gold
+    ingested >> drained >> silver >> gold >> vacuumed
 
 
 music_batch_hourly()

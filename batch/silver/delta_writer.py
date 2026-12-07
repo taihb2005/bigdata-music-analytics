@@ -5,7 +5,9 @@ khử trùng theo khóa chính, cập nhật có điều kiện crawled_at và l
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import time
 from typing import Any
 
 import pyarrow as pa
@@ -23,7 +25,7 @@ from batch.silver.schemas import (
 )
 
 
-def _normalize_delta_uri(base_path: str | Path, table_name: str) -> str:
+def _normalize_delta_uri(base_path: str | Path, table_name: str, *, create_dir: bool = True) -> str:
     base_str = str(base_path).rstrip("/\\")
     if base_str.startswith("s3a://"):
         s3_base = "s3://" + base_str[len("s3a://") :]
@@ -31,8 +33,27 @@ def _normalize_delta_uri(base_path: str | Path, table_name: str) -> str:
     if base_str.startswith("s3://"):
         return f"{base_str}/{table_name}"
     p = Path(base_str) / table_name
-    p.mkdir(parents=True, exist_ok=True)
+    if create_dir:
+        p.mkdir(parents=True, exist_ok=True)
     return str(p.resolve())
+
+
+def has_local_files_older_than(table_dir: Path, retention_hours: int) -> bool:
+    """Kiểm tra nhanh trên đĩa xem bảng Delta local có file dữ liệu nào cũ hơn retention_hours không."""
+    if int(retention_hours) <= 0:
+        return True
+    if not table_dir.is_dir():
+        return False
+    cutoff = time.time() - int(retention_hours) * 3600
+    for dirpath, dirnames, filenames in os.walk(table_dir):
+        dirnames[:] = [d for d in dirnames if d != "_delta_log"]
+        for fname in filenames:
+            try:
+                if os.stat(os.path.join(dirpath, fname)).st_mtime <= cutoff:
+                    return True
+            except OSError:
+                continue
+    return False
 
 
 def _build_storage_options(config: BatchSilverConfig, uri: str) -> dict[str, str] | None:
@@ -100,12 +121,12 @@ class DeltaLakeManager:
         client.ensure_bucket(bucket)
         self._ensured_buckets.add(bucket)
 
-    def table_uri(self, table_name: str, is_demo: bool = False) -> str:
+    def table_uri(self, table_name: str, is_demo: bool = False, *, create_dir: bool = True) -> str:
         if table_name in SILVER_TABLE_SPECS:
             base = self.config.demo_silver_base_path if is_demo else self.config.silver_base_path
-            return _normalize_delta_uri(base, table_name)
+            return _normalize_delta_uri(base, table_name, create_dir=create_dir)
         if table_name in QUALITY_TABLE_SPECS:
-            return _normalize_delta_uri(self.config.quality_base_path, table_name)
+            return _normalize_delta_uri(self.config.quality_base_path, table_name, create_dir=create_dir)
         raise ValueError(f"Unknown table name: {table_name}")
 
     def _open_or_create(
@@ -162,7 +183,7 @@ class DeltaLakeManager:
             part = ["listened_date"] if (tname == "fact_listen" and self.config.partition_fact_by_date) else None
             self._overwrite_empty(tname, is_demo=False, partition_by=part)
 
-            demo_uri = self.table_uri(tname, is_demo=True)
+            demo_uri = self.table_uri(tname, is_demo=True, create_dir=False)
             demo_opts = _build_storage_options(self.config, demo_uri)
             if DeltaTable.is_deltatable(demo_uri, storage_options=demo_opts):
                 self._overwrite_empty(tname, is_demo=True, partition_by=part)
@@ -174,7 +195,7 @@ class DeltaLakeManager:
 
     def read_rows(self, table_name: str, is_demo: bool = False) -> list[dict[str, Any]]:
         """Đọc toàn bộ các dòng hiện có của một bảng Delta thành danh sách dict."""
-        uri = self.table_uri(table_name, is_demo=is_demo)
+        uri = self.table_uri(table_name, is_demo=is_demo, create_dir=False)
         opts = _build_storage_options(self.config, uri)
         if not DeltaTable.is_deltatable(uri, storage_options=opts):
             return []
@@ -336,8 +357,14 @@ class DeltaLakeManager:
         if int(retention_hours) < 0:
             raise ValueError("retention_hours must be >= 0")
 
-        uri = self.table_uri(table_name, is_demo=is_demo)
+        uri = self.table_uri(table_name, is_demo=is_demo, create_dir=False)
         opts = _build_storage_options(self.config, uri)
+        if opts is None:
+            local_dir = Path(uri)
+            if not (local_dir / "_delta_log").is_dir():
+                return []
+            if not has_local_files_older_than(local_dir, int(retention_hours)):
+                return []
         if not DeltaTable.is_deltatable(uri, storage_options=opts):
             return []
 
@@ -377,18 +404,23 @@ class DeltaLakeManager:
             total_deleted += len(deleted)
 
         if include_demo:
-            for tname in SILVER_TABLE_SPECS:
-                demo_uri = self.table_uri(tname, is_demo=True)
-                demo_opts = _build_storage_options(self.config, demo_uri)
-                if DeltaTable.is_deltatable(demo_uri, storage_options=demo_opts):
-                    deleted_demo = self.vacuum_table(
-                        tname,
-                        retention_hours=eff_retention,
-                        dry_run=dry_run,
-                        is_demo=True,
-                    )
-                    tables_report[f"demo/{tname}"] = deleted_demo
-                    total_deleted += len(deleted_demo)
+            demo_base = str(self.config.demo_silver_base_path)
+            has_demo_root = demo_base.startswith(("s3://", "s3a://")) or Path(demo_base).is_dir()
+            if has_demo_root:
+                for tname in SILVER_TABLE_SPECS:
+                    demo_uri = self.table_uri(tname, is_demo=True, create_dir=False)
+                    demo_opts = _build_storage_options(self.config, demo_uri)
+                    if demo_opts is None and not (Path(demo_uri) / "_delta_log").is_dir():
+                        continue
+                    if DeltaTable.is_deltatable(demo_uri, storage_options=demo_opts):
+                        deleted_demo = self.vacuum_table(
+                            tname,
+                            retention_hours=eff_retention,
+                            dry_run=dry_run,
+                            is_demo=True,
+                        )
+                        tables_report[f"demo/{tname}"] = deleted_demo
+                        total_deleted += len(deleted_demo)
 
         if include_quality:
             for tname in QUALITY_TABLE_SPECS:

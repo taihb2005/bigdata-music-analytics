@@ -917,6 +917,39 @@ class TestSilverVacuum(unittest.TestCase):
             self.assertEqual(len(manager.read_rows("fact_listen")), 1)
             self.assertEqual(len(manager.read_rows("fact_listen", is_demo=True)), 1)
 
+    def test_vacuum_fast_skips_recent_tables_without_creating_empty_demo_dirs(self) -> None:
+        from unittest.mock import patch
+
+        from batch.silver.delta_writer import DeltaLakeManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = MockStorageClient()
+            ev = make_sample_event(uts=1700000100, track_name="Fresh Song", source="lastfm")
+            storage.upload_bytes("bronze", "events/events_p0_1_1_1700001000.jsonl.gz", compress_jsonl([ev]))
+
+            root = Path(tmp)
+            demo_root = root / "delta" / "silver_demo"
+            cfg = BatchSilverConfig(
+                pipeline_version="1.0.0",
+                silver_base_path=str(root / "delta" / "silver"),
+                quality_base_path=str(root / "delta" / "quality"),
+                demo_silver_base_path=str(demo_root),
+                lock_file_path=root / "delta" / ".silver_job.lock",
+                engine="legacy",
+            )
+            rep = BronzeToSilverJob(config=cfg, storage=storage).run()
+            self.assertEqual(rep.status, "succeeded")
+            self.assertFalse(demo_root.exists())
+
+            manager = DeltaLakeManager(cfg)
+            with patch("batch.silver.delta_writer.DeltaTable") as dt_mock:
+                vacuum_rep = manager.vacuum_silver_tables(retention_hours=24, dry_run=False)
+
+            dt_mock.assert_not_called()
+            dt_mock.is_deltatable.assert_not_called()
+            self.assertEqual(vacuum_rep["total_deleted_files"], 0)
+            self.assertFalse(demo_root.exists())
+
     def test_cli_parser_supports_vacuum_command(self) -> None:
         parser = build_parser()
         args_vacuum = parser.parse_args(["vacuum", "--retention-hours", "24", "--dry-run"])

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import gc
 import logging
 from typing import Any
 
@@ -14,6 +15,7 @@ from batch.bronze.producer.pipeline import (
 )
 from batch.bronze.producer.window import current_hour, window
 from batch.common.config import _parse_user_statuses
+from batch.common.spark import stop_all_sessions
 from common.env import load_env, require_env_int
 
 logger = logging.getLogger("batch.airflow_tasks")
@@ -169,7 +171,10 @@ def run_bronze_to_silver(trigger_time: int | None = None) -> dict[str, Any]:
         datetime.fromtimestamp(window_end, tz=timezone.utc).isoformat(),
         target_trigger,
     )
-    report = BronzeToSilverJob().run()
+    try:
+        report = BronzeToSilverJob().run()
+    finally:
+        stop_all_sessions(shutdown_jvm=True)
     result = dict(report.to_dict())
     if report.minio_sync is not None:
         logger.info(
@@ -189,38 +194,28 @@ def vacuum_silver_tables(
     dry_run: bool = False,
     include_quality: bool = True,
 ) -> dict[str, Any]:
-    """Run Delta Lake VACUUM on Silver and Quality tables under FileLock."""
+    """Ensure all Spark sessions/JVM are stopped and GC'd, then run delta-rs VACUUM under FileLock."""
     from filelock import FileLock
 
     from batch.common.config import BatchSilverConfig
+    from batch.silver.delta_writer import DeltaLakeManager
+
+    stop_all_sessions(shutdown_jvm=True)
 
     config = BatchSilverConfig.from_env_and_args()
     eff_retention = config.vacuum_retention_hours if retention_hours is None else int(retention_hours)
     config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(config.lock_file_path), timeout=60):
-        if config.engine == "spark":
-            from batch.silver.spark_delta_writer import SparkDeltaLakeManager
-
-            manager = SparkDeltaLakeManager(config)
-            try:
-                report = manager.vacuum_silver_tables(
-                    retention_hours=eff_retention,
-                    dry_run=bool(dry_run),
-                    include_quality=bool(include_quality),
-                )
-            finally:
-                manager.close()
-        else:
-            from batch.silver.delta_writer import DeltaLakeManager
-
+    try:
+        with FileLock(str(config.lock_file_path), timeout=60):
             report = DeltaLakeManager(config).vacuum_silver_tables(
                 retention_hours=eff_retention,
                 dry_run=bool(dry_run),
                 include_quality=bool(include_quality),
             )
+    finally:
+        gc.collect()
     logger.info(
-        "Completed Silver VACUUM (engine=%s, retention_hours=%s, dry_run=%s, total_deleted_files=%s)",
-        config.engine,
+        "Completed Silver VACUUM (engine=delta-rs, retention_hours=%s, dry_run=%s, total_deleted_files=%s)",
         report["retention_hours"],
         report["dry_run"],
         report["total_deleted_files"],
@@ -241,6 +236,7 @@ def run_gold_analytics() -> dict[str, Any]:
         return run_once("analytics", analytics_store, None, spark_holder, None)
     finally:
         spark_holder.close()
+        stop_all_sessions(shutdown_jvm=True)
 
 
 def run_gold_als(force: bool = False) -> dict[str, Any]:
@@ -256,6 +252,7 @@ def run_gold_als(force: bool = False) -> dict[str, Any]:
         return run_once("als", None, als_settings, spark_holder, als_cfg, force=bool(force))
     finally:
         spark_holder.close()
+        stop_all_sessions(shutdown_jvm=True)
 
 
 def cleanup_bronze_stale_tmp() -> dict[str, Any]:

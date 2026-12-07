@@ -26,11 +26,6 @@ RUN apt-get purge -y --auto-remove gcc libc-dev \
     && rm -rf /var/lib/apt/lists/* /tmp/requirements /tmp/install_batch_spark_jars.py
 USER airflow
 
-COPY --chown=airflow:0 common /opt/airflow/app/common
-COPY --chown=airflow:0 batch /opt/airflow/app/batch
-COPY --chown=airflow:0 stream /opt/airflow/app/stream
-COPY --chown=airflow:0 dataset/users /opt/airflow/app/dataset/users
-
 ENV PYTHONPATH=/opt/airflow/app \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
