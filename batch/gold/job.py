@@ -15,11 +15,11 @@ from .genres import prepare_genres
 PIPELINE_VERSION = 3
 
 
-def refresh(store):
+def refresh(store, spark=None):
     from .spark import engine
     if engine() == "spark":
         from .spark_job import refresh as spark_refresh
-        return spark_refresh(store)
+        return spark_refresh(store, spark=spark)
     return refresh_legacy(store)
 
 

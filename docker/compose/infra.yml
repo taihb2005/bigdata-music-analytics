@@ -8,15 +8,18 @@ services:
     container_name: kafka_container
     hostname: kafka
     restart: unless-stopped
+    mem_limit: ${KAFKA_MEM_LIMIT:-768m}
+    memswap_limit: ${KAFKA_MEM_LIMIT:-768m}
     ports:
       - "9092:9092"
     expose:
       - "9094"
     environment:
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms256m -Xmx512m}
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: INTERNAL://0.0.0.0:9094,EXTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9094,EXTERNAL://${KAFKA_EXTERNAL_HOST}:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9094,EXTERNAL://100.72.238.14:9092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
@@ -47,12 +50,14 @@ services:
     container_name: datalake
     hostname: minio
     restart: unless-stopped
+    mem_limit: ${MINIO_MEM_LIMIT:-384m}
     ports:
       - "19000:9000"
       - "19001:9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      GOMEMLIMIT: ${MINIO_GOMEMLIMIT:-300MiB}
     volumes:
       - minio_data:/data
     command: server /data --console-address ":9001"
@@ -64,7 +69,7 @@ services:
     image: redis:8.2-alpine
     container_name: redis
     restart: always
-    mem_limit: 700m
+    mem_limit: ${REDIS_MEM_LIMIT:-384m}
     ports:
       - "6379:6379"
     environment:
@@ -74,7 +79,7 @@ services:
       - --requirepass
       - ${REDIS_PASSWORD}
       - --maxmemory
-      - 512mb
+      - ${REDIS_MAXMEMORY:-256mb}
       - --maxmemory-policy
       - noeviction
       - --save
@@ -84,7 +89,11 @@ services:
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      test:
+        [
+          "CMD-SHELL",
+          'redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG',
+        ]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -134,7 +143,10 @@ services:
     container_name: hbase
     hostname: hbase
     restart: unless-stopped
-    mem_limit: 2g
+    mem_limit: ${HBASE_MEM_LIMIT:-1536m}
+    environment:
+      HBASE_HEAPSIZE: ${HBASE_HEAPSIZE:-512}
+      HBASE_OPTS: "-XX:+UseG1GC"
     ports:
       - "16010:16010"
       - "9090:9090"
@@ -143,7 +155,11 @@ services:
       - hbase_data_v2:/hbase-data
       - hbase_zk:/tmp/hbase-root
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/9090' && echo list | hbase shell -n 2>&1 | grep -q 'row(s)'"]
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'echo > /dev/tcp/localhost/9090' && echo list | hbase shell -n 2>&1 | grep -q 'row(s)'",
+        ]
       interval: 20s
       timeout: 60s
       retries: 15

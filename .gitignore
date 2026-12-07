@@ -144,9 +144,14 @@ celerybeat-schedule*
 *.sched
 
 # ==============================================================================
-# 8. Apache Airflow / Orchestration (nếu dùng)
+# 8. Apache Airflow / Orchestration
 # ==============================================================================
-airflow/
+airflow/logs/*
+!airflow/logs/.gitkeep
+airflow/plugins/*
+!airflow/plugins/.gitkeep
+airflow/config/*
+!airflow/config/.gitkeep
 airflow.db
 airflow.cfg
 airflow.pod

@@ -96,6 +96,10 @@ class StorageClient(Protocol):
         """Đọc toàn bộ nội dung bytes của một object từ bucket."""
         ...
 
+    def download_to_file(self, bucket: str, object_name: str, dest_path: str | Path) -> Path:
+        """Tải streaming một object từ bucket xuống file cục bộ trên đĩa."""
+        ...
+
 
 
 class MinioStorageClient:
@@ -256,6 +260,12 @@ class MinioStorageClient:
             response.close()
             response.release_conn()
 
+    def download_to_file(self, bucket: str, object_name: str, dest_path: str | Path) -> Path:
+        target = Path(dest_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self.client.fget_object(bucket, object_name, str(target))
+        return target
+
 
 class LocalDiskStorageClient:
     """Hiện thực StorageClient trên ổ đĩa cục bộ (mô phỏng cấu trúc bucket/prefix của S3/MinIO)."""
@@ -364,6 +374,15 @@ class LocalDiskStorageClient:
             raise FileNotFoundError(f"Không tìm thấy object {bucket}/{object_name}")
         return path.read_bytes()
 
+    def download_to_file(self, bucket: str, object_name: str, dest_path: str | Path) -> Path:
+        src = self._object_path(bucket, object_name)
+        if not src.exists():
+            raise FileNotFoundError(f"Không tìm thấy object {bucket}/{object_name}")
+        target = Path(dest_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, target)
+        return target
+
 
 class MockStorageClient:
     """Mock storage phục vụ unit test và mô phỏng offline không cần kết nối mạng."""
@@ -463,4 +482,11 @@ class MockStorageClient:
         if object_name not in self.objects[bucket]:
             raise FileNotFoundError(f"Không tìm thấy object {bucket}/{object_name}")
         return self.objects[bucket][object_name][0]
+
+    def download_to_file(self, bucket: str, object_name: str, dest_path: str | Path) -> Path:
+        data = self.get_object_bytes(bucket, object_name)
+        target = Path(dest_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target
 

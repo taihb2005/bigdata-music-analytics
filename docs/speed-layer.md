@@ -48,7 +48,7 @@ SPEED_MAX_OFFSETS_PER_TRIGGER=10000           # đọc bù nhanh hơn (mặc đ�
 
 Rồi tạo lại riêng Spark: `docker compose --profile stream up -d --no-deps spark-speed-layer`. Replay (`replay`, `replay-real`) cũng ghi vào Kafka này, vào topic `events.demo.lastfm` mà batch consumer không đọc.
 
-Khi đọc Kafka chung thì **tắt producer trên máy mình** (`docker compose stop celery-beat celery-worker`): hai máy cùng chạy producer với cùng API key Last.fm sẽ gọi trùng và dễ bị lỗi 29. Lần `docker compose --profile all up -d` sau sẽ bật lại hai service này, nhớ dừng lại.
+Khi đọc Kafka chung, dùng profile `stream` trên máy speed. Nếu máy này cũng chạy Airflow, tạm dừng lịch `music_batch_hourly` bằng `docker compose exec airflow-scheduler airflow dags pause music_batch_hourly` để tránh hai máy cùng gọi Last.fm bằng một API key.
 
 ## Demo thời gian thực bằng dữ liệu thật
 

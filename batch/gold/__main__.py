@@ -1,39 +1,119 @@
-"""One-shot refresh or scheduled polling. One worker processes one snapshot at a time."""
+"""One-shot refresh for Gold analytics and Spark ALS recommendations (scheduled via Airflow)."""
+from __future__ import annotations
+
 import argparse
 import logging
-import os
-import signal
-from threading import Event
 
 from common.env import load_env as load_dotenv
 
+from batch.common.config import AlsConfig
+from .als_job import purge_legacy_knn_tables, refresh_als_recommendations
 from .catalog import Settings
-from .job import refresh
+from .job import refresh as refresh_analytics
 from .parquet import GoldStore
 
 
-def main():
+class SharedSparkHolder:
+    """Khởi tạo lười và tái sử dụng đúng 1 SparkSession cho cả analytics và Spark ALS."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._spark = None
+
+    def get(self):
+        if self._spark is None:
+            from .spark import session
+
+            s = self.settings
+            self._spark = session(
+                "music-batch-gold",
+                endpoint=s.endpoint,
+                access=s.access,
+                secret=s.secret,
+                secure=s.secure,
+            )
+        return self._spark
+
+    def close(self) -> None:
+        if self._spark is not None:
+            try:
+                self._spark.stop()
+            finally:
+                self._spark = None
+
+
+def _run_als_refresh(als_settings: Settings, spark, config: AlsConfig | None, *, force: bool = False):
+    return refresh_als_recommendations(als_settings, spark=spark, config=config, force=force)
+
+
+def run_once(
+    target: str,
+    analytics_store: GoldStore | None,
+    als_settings: Settings | None,
+    spark_holder: SharedSparkHolder,
+    als_cfg: AlsConfig | None,
+    *,
+    force: bool = False,
+) -> dict[str, object]:
+    from .spark import engine
+
+    results: dict[str, object] = {}
+    if target in ("all", "analytics") and analytics_store is not None:
+        spark = spark_holder.get() if engine() == "spark" else None
+        results["analytics"] = refresh_analytics(analytics_store, spark=spark)
+
+    if target in ("all", "als") and als_settings is not None:
+        results["recommendations"] = _run_als_refresh(
+            als_settings,
+            spark=spark_holder.get(),
+            config=als_cfg,
+            force=force,
+        )
+    return results
+
+
+def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "watch"))
-    parser.add_argument("--interval", type=int, default=int(os.getenv("GOLD_INTERVAL_SECONDS", "900")))
-    args = parser.parse_args()
-    if args.interval < 1:
-        parser.error("interval must be positive")
+    parser.add_argument("command", choices=("run", "purge-knn"))
+    parser.add_argument(
+        "--target",
+        choices=("all", "analytics", "als"),
+        default="all",
+        help="Chọn chạy cả hai luồng (all), chỉ thống kê (analytics), hoặc chỉ gợi ý Spark ALS (als).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Ép chạy lại Spark ALS kể cả khi snapshot Silver chưa đổi (dùng cho lệnh run).",
+    )
+    args = parser.parse_args(argv)
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    store = GoldStore(Settings.from_env())
-    if args.command == "run":
-        logging.info("%s", refresh(store))
+
+    if args.command == "purge-knn":
+        summary = purge_legacy_knn_tables(Settings.for_als_recommendations())
+        logging.info("Purged legacy Item-KNN Gold tables: %s", summary)
         return
-    stop = Event()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: stop.set())
-    while not stop.is_set():
-        try:
-            logging.info("%s", refresh(store))
-        except Exception:
-            logging.exception("Gold refresh failed; retry in %d seconds", args.interval)
-        stop.wait(args.interval)
+
+    base_settings = Settings.from_env()
+    analytics_store = GoldStore(base_settings) if args.target in ("all", "analytics") else None
+    als_settings = Settings.for_als_recommendations() if args.target in ("all", "als") else None
+    als_cfg = AlsConfig.from_env() if args.target in ("all", "als") else None
+
+    spark_holder = SharedSparkHolder(base_settings)
+    try:
+        result = run_once(
+            args.target,
+            analytics_store,
+            als_settings,
+            spark_holder,
+            als_cfg,
+            force=args.force,
+        )
+        logging.info("%s", result["analytics"] if args.target == "analytics" else result)
+    finally:
+        spark_holder.close()
 
 
 if __name__ == "__main__":

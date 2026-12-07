@@ -94,13 +94,3 @@ class BatchEmbeddingsTest(TestCase):
         with FileLock(self.output / ".sync.lock"):
             self.assertEqual(self.sync()["status"], "already_running")
         self.http.post.assert_not_called()
-
-    def test_beat_and_worker_routing(self):
-        from batch.scheduler.celery_app import app, EMBEDDING_QUEUE
-        from batch.scheduler.tasks import sync_track_embeddings as task
-
-        entry = app.conf.beat_schedule["hourly-track-embeddings"]
-        self.assertEqual(entry["task"], task.name)
-        self.assertEqual(entry["schedule"].minute, {45})
-        self.assertEqual(entry["options"]["queue"], EMBEDDING_QUEUE)
-        self.assertEqual(app.amqp.router.route({}, task.name)["queue"].name, EMBEDDING_QUEUE)

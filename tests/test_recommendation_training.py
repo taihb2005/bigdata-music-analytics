@@ -96,5 +96,49 @@ class ModelParamsFromEnvTests(unittest.TestCase):
             model_params_from_env("knn", {})
 
 
+class SpeedModelJobTests(unittest.TestCase):
+    def test_both_models_publish_to_speed_redis_and_their_own_gold_prefix(self):
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+
+        import pyarrow as pa
+
+        from batch.datalake.storage import LocalDiskStorageClient
+        from batch.gold.recommendation import job
+        from stream.processing.model_scores import load_model_scores
+        from tests.fakes import FakeRedis
+
+        table = pa.Table.from_pylist([
+            {"user_id": user, "track_id": track, "track_name": track, "artist_name": "Artist",
+             "artist_id": "a:1", "album_name": "Album", "listened_at": 10}
+            for user, track in [("alice", "t:1"), ("alice", "t:2"), ("bob", "t:2"), ("bob", "t:3")]
+        ])
+        speed = FakeRedis()
+        speed.ping = Mock(return_value=True)
+        env = {"MINIO_GOLD_PREFIX": "batch_analysis", "RECOMMENDATION_GOLD_PREFIX": "speed-models",
+               "RECOMMENDATION_FACTORS": "4", "RECOMMENDATION_ITERATIONS": "2", "RECOMMENDATION_THREADS": "1",
+               "SPEED_REDIS_URL": "redis://speed.example:6380/0", "SPEED_REDIS_PASSWORD": "test"}
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, env, clear=True),
+            patch.object(job.MinioConfig, "from_env"),
+            patch.object(job, "MinioStorageClient", return_value=LocalDiskStorageClient(tmp)),
+            patch.object(job, "read_silver_table_from_minio", return_value=table),
+            patch.object(job.Redis, "from_url", return_value=speed) as connect,
+        ):
+            report = job.train_recommendation_models(run_epoch=123, top_n=1)
+            retry = job.train_recommendation_models(run_epoch=123, top_n=1)
+            self.assertEqual(report["models"], retry["models"])
+            connect.assert_called_with(env["SPEED_REDIS_URL"], password="test", decode_responses=True)
+            for model in ("als", "bpr"):
+                output_dir = Path(tmp, "gold", "speed-models", model, "123")
+                self.assertTrue((output_dir / "_manifest.json").is_file())
+                self.assertTrue((output_dir / f"{model}_recommendations.parquet").is_file())
+                self.assertTrue(load_model_scores(speed, "alice", model=model))
+            self.assertFalse(Path(tmp, "gold", "batch_analysis").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

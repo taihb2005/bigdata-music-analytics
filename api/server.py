@@ -115,11 +115,26 @@ class PooledHBaseReader:
 class AnalyticsReader:
     """Gom các lần đọc MinIO Gold / Redis / HBase thành các hàm trả về dict (tách khỏi HTTP để test)."""
 
-    def __init__(self, redis_client, store=None, clock=time.time, gold_store=None) -> None:
+    def __init__(
+        self,
+        redis_client,
+        store=None,
+        clock=time.time,
+        gold_store=None,
+        gold_rec_store=None,
+    ) -> None:
         self.redis = redis_client
         self.store = store
         self.clock = clock
         self.gold = gold_store
+        if gold_rec_store is not None:
+            self.gold_rec = gold_rec_store
+        elif gold_store is not None:
+            from batch.gold.api import _derive_recommendation_store
+
+            self.gold_rec = _derive_recommendation_store(gold_store)
+        else:
+            self.gold_rec = None
 
     def _call_redis(self, fn, *args, **kwargs):
         if self.redis is None:
@@ -137,6 +152,8 @@ class AnalyticsReader:
             available = getattr(self.store, "available", None)
             hbase = self.store is not None and (available() if callable(available) else True)
             return {"status": "ok", "hbase": hbase}
+        if parts[:3] == ["batch", "gold", "recommendations"]:
+            return self.gold_recommendations_result(parts[3:], query)
         if parts[:2] == ["batch", "gold"]:
             return self.gold_result(parts[2:], query)
         if len(parts) == 3 and parts[0] == "users":
@@ -218,6 +235,48 @@ class AnalyticsReader:
             return {"username": user_key(parts[1]), "track_id": track_id, "penalized_at": int(now)}
         raise ApiError(404, "Không có đường dẫn này")
 
+    def gold_recommendations_result(self, parts, query):
+        if self.gold_rec is None:
+            raise ApiError(503, "API chưa cấu hình kho Gold")
+        from batch.common.config import (
+            RECOMMENDATION_TABLES,
+            USER_RECOMMENDATIONS_TABLE,
+        )
+        from batch.gold.catalog import RUN_ID
+
+        if len(parts) > 1 or (parts and parts[0] not in RECOMMENDATION_TABLES):
+            raise ApiError(404, "Không có bảng gợi ý Gold này")
+        run = query.get("run_id", [None])[0]
+        if run is not None and not RUN_ID.fullmatch(run):
+            raise ApiError(400, "run_id không hợp lệ")
+        limit = _int_param(query, "limit", 100, 1, 1000)
+        offset = _int_param(query, "offset", 0, 0, 2**63 - 1)
+        try:
+            manifest = self.gold_rec.manifest(run) if run else self.gold_rec.latest()
+            if manifest is None:
+                raise ApiError(
+                    404,
+                    "Chưa có lần xuất gợi ý Gold hoàn tất" if not run else "Không tìm thấy lần xuất gợi ý Gold",
+                )
+            if not parts:
+                return manifest
+            table = parts[0]
+            user_id = query.get("user_id", [""])[0].strip()
+            if user_id and table != USER_RECOMMENDATIONS_TABLE:
+                raise ApiError(400, "Bảng này không có bộ lọc user_id")
+            return self.gold_rec.page(
+                manifest,
+                table,
+                offset,
+                limit,
+                user_id=user_id or None,
+            )
+        except ApiError:
+            raise
+        except Exception as exc:
+            print(f"Gold recommendations storage error: {type(exc).__name__}", file=sys.stderr)
+            raise ApiError(503, "Chưa đọc được dữ liệu gợi ý Gold từ MinIO") from exc
+
     def gold_result(self, parts, query):
         if self.gold is None:
             raise ApiError(503, "API chưa cấu hình kho Gold")
@@ -234,7 +293,16 @@ class AnalyticsReader:
             manifest = self.gold.manifest(run) if run else self.gold.latest()
             if manifest is None:
                 raise ApiError(404, "Chưa có lần xuất Gold hoàn tất" if not run else "Không tìm thấy lần xuất Gold")
-            return self.gold.page(manifest, parts[0], offset, limit) if parts else manifest
+            if not parts:
+                return manifest
+            table = parts[0]
+            user_id = query.get("user_id", [""])[0].strip()
+            peer = query.get("peer", [""])[0].strip()
+            if user_id and table not in ("user_genre_top", "genre_diversity", "genre_similarity"):
+                raise ApiError(400, "Bảng này không có bộ lọc user_id")
+            if peer and (not user_id or table != "genre_similarity" or peer == user_id):
+                raise ApiError(400, "Chọn hai user khác nhau trong bảng so sánh gu")
+            return self.gold.page(manifest, table, offset, limit, user_id=user_id or None, peer=peer or None)
         except ApiError:
             raise
         except Exception as exc:
@@ -310,14 +378,20 @@ def main() -> None:
         print(f"Không dùng được HBase ({exc}); /events sẽ trả 503.")
         store = None
     gold = None
+    gold_rec = None
     try:
         from batch.gold.catalog import Settings
+        from batch.gold.delta_recommendations import DeltaRecommendationStore
         from batch.gold.parquet import GoldStore
 
         gold = GoldStore(Settings.from_env())
+        gold_rec = DeltaRecommendationStore(Settings.for_als_recommendations())
     except (ImportError, ValueError) as exc:
         print(f"Gold API chưa sẵn sàng ({type(exc).__name__})", file=sys.stderr)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(AnalyticsReader(redis_client, store, gold_store=gold)))
+    server = ThreadingHTTPServer(
+        (args.host, args.port),
+        make_handler(AnalyticsReader(redis_client, store, gold_store=gold, gold_rec_store=gold_rec)),
+    )
     print(f"API nghe ở http://{args.host}:{args.port}")
     try:
         server.serve_forever()

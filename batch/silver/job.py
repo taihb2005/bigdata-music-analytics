@@ -93,6 +93,7 @@ class BronzeToSilverJob:
     ) -> None:
         self.config = config or BatchSilverConfig.from_env_and_args()
         self.storage = storage
+        self._custom_delta_manager = delta_manager is not None
         self.delta = delta_manager or DeltaLakeManager(self.config)
 
     def _get_minio_client(self) -> StorageClient:
@@ -143,6 +144,18 @@ class BronzeToSilverJob:
         reprocess_all: bool | None = None,
     ) -> PipelineRunReport:
         """Thực thi quy trình 6 bước chuẩn cho một lượt chạy job."""
+        if self.config.engine == "spark" and not self._custom_delta_manager:
+            from batch.silver.spark_job import SparkBronzeToSilverJob
+
+            return SparkBronzeToSilverJob(
+                config=self.config,
+                storage=self.storage,
+            ).run(
+                custom_specs=custom_specs,
+                fail_after_fact_merge=fail_after_fact_merge,
+                reprocess_all=reprocess_all,
+            )
+
         self.config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
         lock = FileLock(str(self.config.lock_file_path), timeout=60)
 

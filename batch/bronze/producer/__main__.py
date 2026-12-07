@@ -19,31 +19,21 @@ def print_json(value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Last.fm Producer: manual run, Celery task, and isolated synthetic demo")
+    parser = argparse.ArgumentParser(description="Last.fm Producer: manual run and isolated synthetic demo (scheduled via Apache Airflow)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init-topics")
     sub.add_parser("schema")
     sub.add_parser("check-config", help="Check required settings without printing the API key")
     demo_parser = sub.add_parser("demo", help="2 synthetic events; no API key required")
     demo_parser.add_argument("--publish", action="store_true")
-    for name in ("run", "enqueue"):
-        command = sub.add_parser(name)
-        command.add_argument("--user", help="Defaults to all users from LASTFM_USERS_FILE (or LASTFM_USERS)")
-        command.add_argument("--users-file", help="Path to JSON/text users file (overrides LASTFM_USERS_FILE)")
-        command.add_argument("--statuses", help="Comma-separated statuses to filter or 'all'")
-        group = command.add_mutually_exclusive_group()
-        group.add_argument("--trigger", help="ISO timestamp with timezone at an exact hour")
-        group.add_argument("--latest", action="store_true", help="Pick a completed hour with this user's recent scrobbles")
-        if name == "run":
-            command.add_argument("--dry-run", action="store_true", help="Save local JSONL, do not send to Kafka")
-        else:
-            command.add_argument("--demo", action="store_true")
-            command.add_argument("--wait", action="store_true", help="Wait up to 60 seconds for the task result")
-            command.add_argument(
-                "--dispatch-all",
-                action="store_true",
-                help="Dispatch all users via batch.bronze.producer.enqueue_hourly_users",
-            )
+    command = sub.add_parser("run")
+    command.add_argument("--user", help="Defaults to all users from LASTFM_USERS_FILE (or LASTFM_USERS)")
+    command.add_argument("--users-file", help="Path to JSON/text users file (overrides LASTFM_USERS_FILE)")
+    command.add_argument("--statuses", help="Comma-separated statuses to filter or 'all'")
+    group = command.add_mutually_exclusive_group()
+    group.add_argument("--trigger", help="ISO timestamp with timezone at an exact hour")
+    group.add_argument("--latest", action="store_true", help="Pick a completed hour with this user's recent scrobbles")
+    command.add_argument("--dry-run", action="store_true", help="Save local JSONL, do not send to Kafka")
     inspect = sub.add_parser("inspect")
     inspect.add_argument("--demo", action="store_true")
     inspect.add_argument("--count", type=int, default=2)
@@ -84,7 +74,7 @@ def main():
             "users_sample": list(resolved_users[:10]),
             "kafka_bootstrap_servers": settings.bootstrap,
             "topic": settings.topic,
-            "schedule": "minute 0 of every hour (single batch across up to 4 workers with immediate per-user Kafka push); minute 30 bronze->silver (previous hour); UTC",
+            "schedule": "Airflow DAGs: music_batch_hourly (0 * * * * UTC), music_gold_als_daily (00:45 UTC+7 / Asia/Ho_Chi_Minh), music_bronze_gc_daily (03:15 UTC)",
         })
         if not settings.api_key.strip() or not resolved_users:
             raise ValueError("Fill LASTFM_API_KEY and LASTFM_USERS_FILE (or LASTFM_USERS) in .env, then rerun this command")
@@ -142,29 +132,9 @@ def main():
             )
         )
     else:
-        is_demo = getattr(args, "demo", False)
-        trigger = DEMO_TRIGGER if is_demo else (parse_trigger(args.trigger) if args.trigger else current_hour())
-        if (
-            args.command == "enqueue"
-            and not is_demo
-            and not args.user
-            and not args.latest
-        ):
-            from batch.scheduler.tasks import enqueue_hourly_users
-            result = enqueue_hourly_users.delay(
-                trigger_time=trigger,
-                demo=False,
-                users_file=args.users_file,
-                statuses=args.statuses,
-            )
-            print_json({"task_id": result.id, "trigger_time": trigger, "batch": True})
-            if args.wait:
-                print_json(result.get(timeout=600))
-            return
-
-        if is_demo:
-            users = [DEMO_USER]
-        elif args.user:
+        is_demo = False
+        trigger = parse_trigger(args.trigger) if args.trigger else current_hour()
+        if args.user:
             users = [args.user]
         elif args.users_file or args.statuses is not None:
             target_file = args.users_file or settings.users_file
@@ -179,25 +149,18 @@ def main():
 
         if not users:
             parser.error("No users found; set LASTFM_USERS_FILE / LASTFM_USERS or pass --user YOUR_USERNAME")
-        if args.command == "run" and len(users) > 1 and not args.latest and not is_demo:
+        if len(users) > 1 and not args.latest:
             print_json(run_batch_window(users, trigger, publish=not args.dry_run, demo=False, settings=settings))
             return
         for username in users:
             user_trigger = trigger
-            if args.latest and not is_demo:
+            if args.latest:
                 client = LastFMClient(settings.api_key, settings.interval)
                 try:
                     user_trigger = client.latest_completed_trigger(username, current_hour())
                 finally:
                     client.close()
-            if args.command == "run":
-                print_json(run_window(username, user_trigger, not args.dry_run, settings=settings))
-            else:
-                from batch.scheduler.tasks import ingest_user_window
-                result = ingest_user_window.delay(username=username, trigger_time=user_trigger, demo=is_demo)
-                print_json({"task_id": result.id, "username": username, "trigger_time": user_trigger})
-                if args.wait:
-                    print_json(result.get(timeout=60))
+            print_json(run_window(username, user_trigger, not args.dry_run, settings=settings))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,248 @@
+# ==============================================================================
+# Apache Airflow
+# ==============================================================================
+x-airflow-common: &airflow-common
+  image: music-airflow:local
+  build:
+    context: .
+    dockerfile: docker/airflow.Dockerfile
+  profiles: ["batch", "all"]
+  working_dir: /opt/airflow
+  env_file:
+    - .env
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__CORE__HOSTNAME_CALLABLE: socket.gethostname
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Set AIRFLOW_JWT_SECRET in .env}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY:?Set AIRFLOW_API_SECRET_KEY in .env}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env}:${AIRFLOW_POSTGRES_PASSWORD:?Set AIRFLOW_POSTGRES_PASSWORD in .env}@airflow-postgres/${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env}:${AIRFLOW_POSTGRES_PASSWORD:?Set AIRFLOW_POSTGRES_PASSWORD in .env}@airflow-postgres/${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}
+    AIRFLOW__CELERY__BROKER_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: UTC
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/logs:/opt/airflow/logs
+    - ./airflow/config:/opt/airflow/config
+    - ./airflow/plugins:/opt/airflow/plugins
+    - ./common:/opt/airflow/app/common
+    - ./batch:/opt/airflow/app/batch
+    - ./data/producer:/opt/airflow/data/producer
+    - ./data/delta:/opt/airflow/data/delta
+    - ./data/embeddings:/opt/airflow/data/embeddings
+    - ./dataset/users:/opt/airflow/app/dataset/users:ro
+  user: "${AIRFLOW_UID:?Set AIRFLOW_UID in .env}:0"
+  depends_on: &airflow-common-depends-on
+    redis:
+      condition: service_healthy
+    airflow-postgres:
+      condition: service_healthy
+  networks:
+    - music-net
+
+services:
+  airflow-postgres:
+    profiles: ["batch", "all"]
+    image: postgres:16
+    container_name: airflow_postgres
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "work_mem=4MB", "-c", "max_connections=60"]
+    environment:
+      POSTGRES_USER: ${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${AIRFLOW_POSTGRES_PASSWORD:?Set AIRFLOW_POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}
+    volumes:
+      - airflow_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env} -d ${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}",
+        ]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+    networks:
+      - music-net
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow_init
+    restart: "no"
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /opt/airflow/{logs,dags,plugins,config,data/producer,data/delta,data/embeddings}
+        chown -R "${AIRFLOW_UID:?Set AIRFLOW_UID in .env}:0" /opt/airflow/{logs,dags,plugins,config,data/producer,data/delta,data/embeddings}
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:?Set AIRFLOW_ADMIN_USER in .env}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}
+    user: "0:0"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    container_name: airflow_apiserver
+    hostname: airflow_apiserver
+    command: api-server
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__API__WORKERS: "${AIRFLOW_API_WORKERS:?Set AIRFLOW_API_WORKERS in .env}"
+    ports:
+      - "${AIRFLOW_PORT:?Set AIRFLOW_PORT in .env}:8080"
+    healthcheck:
+      test:
+        ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 25s
+      retries: 8
+      start_period: 90s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow_scheduler
+    hostname: airflow_scheduler
+    command: scheduler
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "${AIRFLOW_SCHEDULER_PARSING_PROCESSES:?Set AIRFLOW_SCHEDULER_PARSING_PROCESSES in .env}"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 25s
+      retries: 8
+      start_period: 90s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: airflow_dag_processor
+    hostname: airflow_dag_processor
+    command: dag-processor
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "${AIRFLOW_DAG_PROCESSOR_PARSING_PROCESSES:?Set AIRFLOW_DAG_PROCESSOR_PARSING_PROCESSES in .env}"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"',
+        ]
+      interval: 60s
+      timeout: 30s
+      retries: 10
+      start_period: 120s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-triggerer:
+    <<: *airflow-common
+    container_name: airflow_triggerer
+    hostname: airflow_triggerer
+    command: triggerer
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"',
+        ]
+      interval: 120s
+      timeout: 120s
+      retries: 8
+      start_period: 120s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-worker:
+    <<: *airflow-common
+    container_name: airflow_worker
+    hostname: airflow_worker
+    command:
+      - celery
+      - worker
+      - -q
+      - default,ingestion
+      - --concurrency
+      - ${AIRFLOW_WORKER_CONCURRENCY:?Set AIRFLOW_WORKER_CONCURRENCY in .env}
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - 'celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}" || celery --app airflow.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}"'
+      interval: 120s
+      timeout: 120s
+      retries: 8
+      start_period: 120s
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      minio:
+        condition: service_started
+      embedding-ollama:
+        condition: service_started
+
+  airflow-spark-worker:
+    <<: *airflow-common
+    container_name: airflow_spark_worker
+    hostname: airflow_spark_worker
+    command:
+      - celery
+      - worker
+      - -q
+      - silver,gold
+      - --concurrency
+      - ${SPARK_WORKER_CONCURRENCY:?Set SPARK_WORKER_CONCURRENCY in .env}
+    mem_limit: ${SPARK_WORKER_MEM_LIMIT:?Set SPARK_WORKER_MEM_LIMIT in .env}
+    memswap_limit: ${SPARK_WORKER_MEM_LIMIT:?Set SPARK_WORKER_MEM_LIMIT in .env}
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - 'celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}" || celery --app airflow.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}"'
+      interval: 60s
+      timeout: 30s
+      retries: 8
+      start_period: 90s
+    environment:
+      <<: *airflow-common-env
+      DUMB_INIT_SETSID: "0"
+      MALLOC_ARENA_MAX: "2"
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      minio:
+        condition: service_started

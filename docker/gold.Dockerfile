@@ -22,7 +22,8 @@ RUN python /tmp/install_batch_spark_jars.py
 
 COPY common /app/common
 COPY batch/__init__.py /app/batch/__init__.py
+COPY batch/common /app/batch/common
 COPY batch/gold /app/batch/gold
 COPY scripts/check_spark_migration.py /app/scripts/check_spark_migration.py
 
-CMD ["python", "-m", "batch.gold", "watch"]
+CMD ["python", "-m", "batch.gold", "run"]

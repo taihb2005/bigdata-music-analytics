@@ -5,8 +5,7 @@
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PRODUCER_OUTPUT_DIR=/app/output
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
@@ -27,6 +26,6 @@ ENV PYTHONPATH=/app
 COPY dataset/users /app/dataset/users
 COPY tests /app/tests
 
-RUN mkdir -p /app/output
+RUN mkdir -p /app/data/producer /app/data/delta
 
 CMD ["python", "-m", "batch.bronze.producer", "--help"]

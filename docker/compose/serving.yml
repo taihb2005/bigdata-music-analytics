@@ -13,7 +13,6 @@ services:
     env_file:
       - .env
     environment:
-      GOLD_MINIO_ENDPOINT: ${GOLD_MINIO_ENDPOINT:-minio:9000}
       REDIS_URL: redis://redis:6379/${STREAM_REDIS_DB:-2}
       HBASE_HOST: hbase
     command:
@@ -37,7 +36,7 @@ services:
         condition: service_completed_successfully
         required: false
     restart: unless-stopped
-    mem_limit: 256m
+    mem_limit: ${API_MEM_LIMIT:-256m}
     networks:
       - music-net
 
@@ -56,5 +55,6 @@ services:
     depends_on:
       - api
     restart: unless-stopped
+    mem_limit: ${DASHBOARD_MEM_LIMIT:-384m}
     networks:
       - music-net

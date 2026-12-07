@@ -27,7 +27,7 @@ Train ALS + BPR (implicit, CPU)                        │  nghe đúng bài v�
 
 ## 1. Batch: train ALS/BPR
 
-Task Celery `batch.recommendation.train_models` (queue `silver_cleaning`, Beat chạy 02:00 UTC hằng ngày):
+DAG Airflow `music_speed_models_daily` chạy lúc 09:00 giờ Việt Nam hằng ngày trên queue `gold`.
 
 1. Đọc **bản hiện hành** của bảng Delta `s3://silver/fact_listen` thẳng qua S3 (`deltalake`), chỉ các cột
    `user_id, track_id, track_name, artist_name, album_name, artist_id, listened_at`. Delta log quyết định file
@@ -59,7 +59,7 @@ python -m batch.gold.recommendation --input data/delta/silver/fact_listen `
 |---|---|---|
 | `SILVER_PUSH_MINIO` | `false` | Phải là `true` thì Silver mới được đẩy lên MinIO (task train đọc từ đó) |
 | `MINIO_SILVER_BUCKET` / `MINIO_RECOMMENDATION_PREFIX` | `silver` / `fact_listen` | Bảng Silver đầu vào |
-| `MINIO_GOLD_BUCKET` / `MINIO_GOLD_PREFIX` | `gold` / `recommendation` | Nơi ghi artifact |
+| `MINIO_GOLD_BUCKET` / `RECOMMENDATION_GOLD_PREFIX` | `gold` / `recommendation` | Nơi ghi artifact |
 | `RECOMMENDATION_TOP_N` | `50` | Số bài gợi ý mỗi user |
 | `RECOMMENDATION_FACTORS` | `64` | Số chiều latent |
 | `RECOMMENDATION_ALS_ITERATIONS` | `20` | Số vòng ALS |
@@ -76,23 +76,19 @@ Mọi tham số train đều đặt được riêng cho từng model bằng `REC
 `DEFAULT_PARAMS` trong `batch/gold/recommendation/trainer.py` (hàm `model_params_from_env`, `evaluate_recs
 --models` cũng dùng hàm này). Vì vậy `RECOMMENDATION_ITERATIONS` cũ vẫn có tác dụng nếu không đặt biến riêng.
 (Trước đây compose luôn đặt biến này bằng 20 nên BPR chỉ chạy 20 vòng thay vì 100.) Biến mới chỉ cần thêm vào
-`.env`: `celery-silver-worker` đã nạp `env_file: .env`.
+`.env` của `airflow-spark-worker`.
 
 ## 2. Triển khai
 
-**Image batch** (`docker/batch.Dockerfile`) cần:
-
-- `libgomp1`: thiếu thì `implicit` không import được trên `python:3.12-slim`.
-- `ENV PYTHONPATH=/app`: Celery chỉ thêm thư mục làm việc vào `sys.path` lúc nạp app rồi gỡ ra; task import
-  `stream.processing.model_scores` lúc chạy nên thiếu biến này sẽ báo `No module named 'stream'`.
-- `implicit`, `scipy` trong `requirements/batch.txt` (`interactions.py` import trực tiếp).
+Image Airflow (`docker/airflow.Dockerfile`) có `libgomp1`, `implicit`, `scipy` và module
+`stream.processing.model_scores` để worker train trên CPU và ghi điểm vào Redis.
 
 **Batch worker phải tới được Redis speed:**
 
 - Batch và speed chạy chung một máy: mặc định `redis://redis-speed:6379/0` qua mạng `music-net`
   (`redis-speed` khai báo trong `docker/compose/infra.yml`, bật cùng profile `batch`).
 - Artifact ghi vào bucket gold dưới prefix `RECOMMENDATION_GOLD_PREFIX` (mặc định `recommendation`), tách khỏi
-  `MINIO_GOLD_PREFIX` (`batch_analysis`) của gold-worker.
+  `MINIO_GOLD_PREFIX` (`batch_analysis`) của báo cáo Gold.
 - Khác máy (qua Tailscale):
   - Máy speed: đặt `REDIS_SPEED_BIND_IP=<ip-tailscale-máy-speed>` trong `.env` (`tailscale ip -4`), rồi tạo lại
     `redis-speed`: `docker compose --profile stream up -d redis-speed`. Mặc định cổng chỉ mở ở `127.0.0.1`.
@@ -322,9 +318,9 @@ python -m stream.tools.evaluate_recs --file data/replay/bronze_team.jsonl --mode
 # Toàn bộ stack
 docker compose --profile all up -d --build
 
-# Train ngay, không chờ 02:00
-docker compose exec celery-silver-worker celery -A batch.scheduler.celery_app call batch.recommendation.train_models
-docker compose logs -f celery-silver-worker
+# Chạy thêm một lượt train và kiểm tra trạng thái trong Airflow
+docker compose exec airflow-scheduler airflow dags trigger music_speed_models_daily
+docker compose exec airflow-scheduler airflow dags list-runs music_speed_models_daily
 
 # Gọi API
 curl "http://localhost:8002/users/<user>/recommendations?k=10"
