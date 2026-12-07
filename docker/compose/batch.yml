@@ -3,6 +3,24 @@
 # (Lập lịch & thực thi tự động được điều phối bởi Apache Airflow trong scheduler.yml)
 # ==============================================================================
 services:
+  bpr-postgres:
+    profiles: ["batch", "all"]
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: music_bpr
+      POSTGRES_DB: music_bpr
+      POSTGRES_PASSWORD: ${BPR_POSTGRES_PASSWORD}
+    volumes:
+      - bpr_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "music_bpr", "-d", "music_bpr"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - music-net
+
   kafka-init:
     profiles: ["batch", "stream", "all"]
     image: music-batch:local

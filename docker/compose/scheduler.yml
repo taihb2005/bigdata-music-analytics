@@ -37,6 +37,7 @@ x-airflow-common: &airflow-common
     - ./data/delta:/opt/airflow/data/delta
     - ./data/embeddings:/opt/airflow/data/embeddings
     - ./dataset/users:/opt/airflow/app/dataset/users:ro
+    - ./music_bpr:/opt/airflow/app/music_bpr:ro
   user: "${AIRFLOW_UID:?Set AIRFLOW_UID in .env}:0"
   depends_on: &airflow-common-depends-on
     redis:

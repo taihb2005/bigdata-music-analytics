@@ -71,6 +71,23 @@ docker compose --profile batch up -d --build
 
 Mở Airflow ở `http://localhost:8082` và đăng nhập bằng `AIRFLOW_ADMIN_USER` và `AIRFLOW_ADMIN_PASSWORD` trong `.env`. Bật DAG `music_batch_hourly` để tạo dữ liệu Silver và `music_gold_als_daily` nếu cần kết quả Spark ALS lúc 00:45 giờ Việt Nam. Hai DAG thay Celery Beat được bật khi tạo lần đầu.
 
+DAG `music_gold_bpr_daily` tự bật khi tạo lần đầu và chạy lúc 00:45 giờ Việt Nam trên
+`airflow-worker`. ALS chạy trên `airflow-spark-worker`. Để xuất BPR ngay, chọn
+**Trigger DAG** cho `music_gold_bpr_daily`. Khi triển khai với file `.env` cũ, thêm
+`MINIO_GOLD_BPR_PREFIX=user_recommendations_bpr`, `BPR_POSTGRES_HOST=bpr-postgres`
+và đặt mật khẩu riêng cho `BPR_POSTGRES_PASSWORD` trước khi chạy Compose.
+
+Đặt bản mô hình đã huấn luyện tại `music_bpr/listening_bpr.npz` trên máy chạy batch.
+Job nạp các vector người dùng và bài hát vào database `music_bpr` trong service
+`bpr-postgres` (volume `bpr_pgdata`). Hai bảng `bpr_user_factors` và `bpr_track_factors`
+dùng `model_sha256` để đối chiếu với phiên bản mô hình trong Gold. Mỗi phiên bản mới
+xuất tối đa 10 bài chưa nghe cho từng người trong file sang Delta `gold/user_recommendations_bpr`.
+Để cập nhật người dùng và lượt nghe mới, thay file bằng bản huấn luyện mới trước kỳ chạy kế tiếp.
+
+Trên dashboard batch, chọn **Gợi ý bài hát**, chọn **ALS** hoặc **BPR** rồi nhập ID người nghe.
+API tương ứng là `GET /batch/gold/recommendations/user_recommendations?algorithm=bpr&user_id=<id>`.
+Bỏ `algorithm` để đọc ALS.
+
 Ở phút 45 mỗi giờ, DAG `music_track_embeddings_hourly` chạy trên `airflow-worker`. Worker đọc
 `dim_track` và `dim_artist` tại `SILVER_BASE_PATH`, lấy tên gốc và tối đa 5 tag của bài (dùng tag
 của nghệ sĩ khi bài thiếu tag). Lần đầu có dữ liệu, Ollama tự tải `nomic-embed-text:v1.5`.

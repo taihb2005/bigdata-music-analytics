@@ -21,3 +21,7 @@ pyarrow>=21.0.0,<25.0.0
 # Offline implicit-feedback recommendation (CPU ALS/BPR)
 implicit>=0.7.2
 scipy>=1.10.0
+pandas>=2.0.0,<3.0.0
+psycopg[binary]>=3.2,<4
+pgvector>=0.3.6,<1
+threadpoolctl>=3,<4

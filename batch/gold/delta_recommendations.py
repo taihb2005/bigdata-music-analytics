@@ -1,4 +1,4 @@
-"""Đọc bảng gợi ý Spark ALS Top-20 từ Delta Lake trên MinIO cho tầng Serving API."""
+"""Read published ALS and BPR recommendation snapshots from Delta Lake."""
 from __future__ import annotations
 
 from typing import Any
@@ -10,28 +10,23 @@ from .catalog import Settings
 class DeltaRecommendationStore:
     """Đọc phân trang bảng Delta `user_recommendations` trên MinIO bằng `deltalake` + PyArrow."""
 
-    def __init__(self, settings: Settings | None = None, table_uri: str | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, table_uri: str | None = None, *, algorithm="spark_als_implicit_7d") -> None:
         self.settings = settings or Settings.for_als_recommendations()
-        if table_uri is not None:
-            self.table_uri = table_uri
-        else:
-            prefix = self.settings.prefix.strip("/")
-            self.table_uri = (
-                f"s3://{self.settings.bucket}/{prefix}" if prefix else f"s3://{self.settings.bucket}"
-            )
+        self.table_uri = table_uri or self.settings.delta_uri()
+        self.algorithm = algorithm
 
     def _storage_options(self) -> dict[str, str] | None:
         if "://" not in self.table_uri:
             return None
         return self.settings.delta_options()
 
-    def _open_table(self):
+    def _open_table(self, version=None):
         from deltalake import DeltaTable
         from deltalake.exceptions import TableNotFoundError
 
         uri = self.table_uri.replace("s3a://", "s3://", 1)
         try:
-            return DeltaTable(uri, storage_options=self._storage_options())
+            return DeltaTable(uri, version=version, storage_options=self._storage_options())
         except TableNotFoundError:
             return None
 
@@ -39,30 +34,20 @@ class DeltaRecommendationStore:
         dt = self._open_table()
         if dt is None:
             return None
-        dataset = dt.to_pyarrow_dataset()
-        total = dataset.count_rows()
-        run_id = None
-        run_date = None
-        generated_at_utc = None
-        silver_version = None
-        for batch in dataset.to_batches(
-            columns=["run_id", "run_date", "generated_at_utc", "silver_version"],
-            batch_size=1,
-        ):
-            if batch.num_rows > 0:
-                first = batch.slice(0, 1).to_pylist()[0]
-                run_id = first.get("run_id")
-                run_date = first.get("run_date")
-                generated_at_utc = first.get("generated_at_utc")
-                silver_version = first.get("silver_version")
-                break
+        if self.algorithm == "bpr":
+            commit = next(iter(dt.history(1)))
+            if commit["version"] != dt.version():
+                dt = self._open_table(commit["version"])
+            info = {key: commit[key] for key in ("run_id", "generated_at_utc", "model_sha256")}
+        else:
+            fields = ["run_id", "run_date", "generated_at_utc", "silver_version"]
+            rows = dt.to_pyarrow_dataset().head(1, columns=fields).to_pylist()
+            info = rows[0] if rows else dict.fromkeys(fields)
+        total = dt.to_pyarrow_dataset().count_rows()
         return {
             "status": "succeeded",
-            "algorithm": "spark_als_implicit_7d",
-            "run_id": run_id,
-            "run_date": run_date,
-            "generated_at_utc": generated_at_utc,
-            "silver_version": silver_version,
+            "algorithm": self.algorithm,
+            **info,
             "delta_version": dt.version(),
             "delta_path": self.table_uri,
             "tables": {
@@ -92,7 +77,7 @@ class DeltaRecommendationStore:
     ) -> dict[str, Any]:
         if table != USER_RECOMMENDATIONS_TABLE:
             raise KeyError(table)
-        dt = self._open_table()
+        dt = self._open_table(manifest["delta_version"])
         if dt is None:
             raise FileNotFoundError(f"Delta recommendation table not found: {self.table_uri}")
 

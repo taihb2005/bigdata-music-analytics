@@ -1,4 +1,4 @@
-"""Read published batch results and Spark ALS Delta recommendations over HTTP."""
+"""Read published batch results and Delta recommendations over HTTP."""
 import argparse
 import json
 import logging
@@ -45,15 +45,21 @@ class GoldReader:
     def _route_recommendations(self, tail_parts, query):
         if len(tail_parts) > 1:
             raise ApiError(404, "Không có đường dẫn này")
-        if self.rec_store is None:
-            raise ApiError(503, "API chưa cấu hình kho Gold")
+        algorithm = query.get("algorithm", ["als"])[0]
+        if algorithm not in ("als", "bpr"):
+            raise ApiError(400, "algorithm phải là als hoặc bpr")
         run = query.get("run_id", [None])[0]
         if run is not None and not RUN_ID.fullmatch(run):
             raise ApiError(400, "run_id không hợp lệ")
         limit = integer_param(query, "limit", 100, 1, 1000)
         offset = integer_param(query, "offset", 0, 0, 2**63 - 1)
         try:
-            manifest = self.rec_store.manifest(run) if run else self.rec_store.latest()
+            rec_store = self.rec_store
+            if algorithm == "bpr":
+                rec_store = DeltaRecommendationStore(Settings.for_bpr_recommendations(), algorithm="bpr")
+            if rec_store is None:
+                raise ApiError(503, "API chưa cấu hình kho Gold")
+            manifest = rec_store.manifest(run) if run else rec_store.latest()
             if manifest is None:
                 raise ApiError(
                     404,
@@ -67,7 +73,7 @@ class GoldReader:
             user_id = query.get("user_id", [""])[0].strip()
             if user_id and table != USER_RECOMMENDATIONS_TABLE:
                 raise ApiError(400, "Bảng này không có bộ lọc user_id")
-            return self.rec_store.page(
+            return rec_store.page(
                 manifest,
                 table,
                 offset,
@@ -149,7 +155,7 @@ def main():
     load_env()
     try:
         store = GoldStore(Settings.from_env())
-        rec_store = GoldStore.for_recommendations(Settings.for_als_recommendations())
+        rec_store = DeltaRecommendationStore(Settings.for_als_recommendations())
     except ValueError as exc:
         logging.error("Gold configuration error: %s", exc)
         store = None

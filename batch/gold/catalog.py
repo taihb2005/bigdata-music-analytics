@@ -12,6 +12,7 @@ from minio.error import S3Error
 
 from batch.common.config import (
     ALS_PIPELINE_VERSION,
+    DEFAULT_LEGACY_KNN_PREFIX,
     RECOMMENDATION_TABLES,
 )
 from common.env import load_env, require_env, require_env_bool
@@ -69,6 +70,18 @@ class Settings:
     def for_als_recommendations(cls):
         load_env()
         return cls.from_env(prefix=require_env("MINIO_GOLD_ALS_PREFIX"))
+
+    @classmethod
+    def for_bpr_recommendations(cls):
+        settings = cls.from_env()
+        prefix = require_env("MINIO_GOLD_BPR_PREFIX").strip("/")
+        for other in (settings.prefix, require_env("MINIO_GOLD_ALS_PREFIX").strip("/"), DEFAULT_LEGACY_KNN_PREFIX):
+            if not prefix or not other or prefix == other or prefix.startswith(other + "/") or other.startswith(prefix + "/"):
+                raise ValueError("MINIO_GOLD_BPR_PREFIX phải tách biệt với Gold analytics, ALS và Item-KNN cũ.")
+        return settings.with_prefix(prefix)
+
+    def delta_uri(self):
+        return f"s3://{self.bucket}/{self.prefix}".rstrip("/")
 
     def with_prefix(self, prefix: str) -> "Settings":
         return Settings(
