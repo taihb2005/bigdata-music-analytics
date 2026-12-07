@@ -49,6 +49,7 @@ services:
     container_name: music_dashboard
     environment:
       MUSIC_API_URL: http://api:8000
+      SPEED_API_URL: ${SPEED_API_URL:-http://speed-api:8000}
       DASHBOARD_DEFAULT_VIEW: ${DASHBOARD_DEFAULT_VIEW:-}
     ports:
       - "8501:8501"

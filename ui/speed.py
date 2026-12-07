@@ -1,0 +1,206 @@
+"""Streamlit views for realtime listening analytics and recommendations."""
+from __future__ import annotations
+
+from urllib.parse import quote
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+
+KINDS = {"Bài hát": "tracks", "Nghệ sĩ": "artists", "Album": "albums"}
+RANKING_COLORS = {
+    "Bài hát": ("#2453be", "#87aaf5"),
+    "Nghệ sĩ": ("#10736e", "#73c7be"),
+    "Album": ("#6741ab", "#b7a2e8"),
+}
+WINDOWS = {"5 phút": "5m", "15 phút": "15m", "1 giờ": "1h", "6 giờ": "6h", "24 giờ": "24h"}
+EVENT_COLUMNS = {
+    "played_at": "Thời điểm nghe (UTC)", "track": "Bài hát",
+    "artist": "Nghệ sĩ", "album": "Album", "loved": "Yêu thích",
+}
+
+
+def show_table(items, columns, empty_message):
+    if not items:
+        st.info(empty_message)
+        return
+    frame = pd.DataFrame(items).reindex(columns=list(columns)).rename(columns=columns)
+    st.dataframe(frame, hide_index=True, use_container_width=True)
+
+
+def ranking_chart(items, kind, *, compact=False):
+    frame = pd.DataFrame(items).assign(rank=range(1, len(items) + 1))
+    peak = int(frame["plays"].max())
+    limit = peak + max(1, round(peak * (0.28 if compact else 0.16)))
+    dark, light = RANKING_COLORS[kind]
+    base = alt.Chart(frame).encode(
+        x=alt.X(
+            "plays:Q", title="Lượt nghe", scale=alt.Scale(domain=[0, limit], nice=False),
+            axis=None if compact else alt.Axis(tickCount=5, tickMinStep=1, format=",d"),
+        ),
+        y=alt.Y(
+            "name:N", title=None, sort=frame["name"].tolist(),
+            axis=None if compact else alt.Axis(labelLimit=270, labelOverlap=False),
+            scale=alt.Scale(paddingInner=0.32, paddingOuter=0.22),
+        ),
+        tooltip=[
+            alt.Tooltip("rank:Q", title="Hạng", format="d"),
+            alt.Tooltip("name:N", title=kind),
+            alt.Tooltip("plays:Q", title="Lượt nghe", format=",d"),
+        ],
+    )
+    bars = base.mark_bar(
+        cornerRadiusEnd=4,
+        **({"size": 8, "yOffset": 7} if compact else {}),
+    ).encode(
+        color=alt.condition(alt.datum.rank == 1, alt.value(dark), alt.value(light)),
+    )
+    counts = base.mark_text(
+        align="left", dx=6, dy=7 if compact else 0, color="#243b5a", fontSize=12, fontWeight=600,
+    ).encode(
+        text=alt.Text("plays:Q", format=",d"),
+    )
+    marks = bars + counts
+    if compact:
+        names = base.mark_text(
+            align="left", dy=-8, color="#415775", fontSize=12, limit=alt.ExprRef(expr="width"),
+        ).encode(x=alt.value(0), text="name:N")
+        marks += names
+    chart = (
+        marks.properties(height=alt.Step(33 if compact else 35))
+        .configure_view(stroke=None)
+        .configure_axis(domain=False, tickSize=0, gridColor="#e8eef7", labelColor="#415775", labelPadding=6)
+        .configure_axisX(titleColor="#415775", titlePadding=12)
+    )
+    st.altair_chart(chart, use_container_width=True)
+
+
+def trending(base, get_json):
+    with st.form("speed_trending_form"):
+        left, middle, right = st.columns(3)
+        kind = left.selectbox("Xếp hạng theo", list(KINDS))
+        window = middle.selectbox("Cửa sổ thời gian", list(WINDOWS))
+        limit = right.selectbox("Số hạng mục", [5, 10, 20, 50], index=1)
+        submitted = st.form_submit_button("Xem bảng xếp hạng", type="primary")
+    if submitted:
+        data, error = get_json(
+            base, "global/top", {"kind": KINDS[kind], "window": WINDOWS[window], "k": limit}, timeout=4,
+        )
+        st.session_state.speed_trending = data, error, kind, window
+    if "speed_trending" not in st.session_state:
+        return
+    data, error, kind, window = st.session_state.speed_trending
+    if error:
+        st.warning(error)
+        return
+    if not data["items"]:
+        st.info(f"Chưa có lượt nghe trong cửa sổ {window}.")
+        return
+
+    with st.container(key="speed_chart_trending", border=True):
+        st.subheader(f"{kind} thịnh hành trong {window}")
+        if data.get("end") is not None:
+            end = pd.to_datetime(data["end"], unit="s", utc=True)
+            st.caption(f"Cửa sổ kết thúc lúc {end:%d/%m/%Y %H:%M:%S} UTC.")
+        ranking_chart(data["items"], kind)
+        with st.expander("Xem số liệu"):
+            show_table(data["items"], {"name": kind, "plays": "Lượt nghe"}, "Chưa có dữ liệu.")
+
+
+def listener(base, get_json):
+    with st.form("speed_listener_form"):
+        left, right = st.columns([2, 1])
+        username = left.text_input("Tên người dùng Last.fm", max_chars=100).strip()
+        recent = right.selectbox("Số lượt nghe gần nhất", [10, 20, 50], index=1)
+        include_events = st.checkbox("Xem sự kiện lưu trong HBase")
+        submitted = st.form_submit_button("Xem thống kê người nghe", type="primary")
+    if submitted:
+        st.session_state.pop("speed_listener", None)
+        if not username:
+            st.info("Nhập tên người dùng Last.fm.")
+            return
+        path = f"users/{quote(username, safe='')}"
+        data, error = get_json(base, f"{path}/analytics", {"top": 10, "recent": recent}, timeout=4)
+        events, events_error = (
+            get_json(base, f"{path}/events", {"limit": recent}, timeout=4) if include_events else (None, None)
+        )
+        st.session_state.speed_listener = username, data, error, include_events, events, events_error
+    if "speed_listener" not in st.session_state:
+        return
+    username, data, error, include_events, events, events_error = st.session_state.speed_listener
+    st.subheader(f"Người nghe · {username}")
+    if error:
+        st.warning(error)
+    else:
+        summary = data["summary"]
+        cols = st.columns(3)
+        cols[0].metric("Lượt nghe gần đây", f"{int(summary.get('play_count') or 0):,}")
+        cols[1].metric("Lượt yêu thích", f"{int(summary.get('loved_count') or 0):,}")
+        cols[2].metric("Thời lượng có ghi nhận", f"{int(summary.get('listening_ms') or 0) / 60_000:,.1f} phút")
+        if description := data.get("scope", {}).get("description"):
+            st.caption(description)
+        for column, (kind, category) in zip(st.columns(3), KINDS.items()):
+            with column.container(key=f"speed_chart_{category}", border=True):
+                st.subheader(f"Top {kind.lower()}")
+                items = data[f"top_{category}"]
+                if not items:
+                    st.info("Chưa có dữ liệu.")
+                    continue
+                ranking_chart(items, kind, compact=True)
+                with st.expander("Xem số liệu"):
+                    show_table(items, {"name": kind, "plays": "Lượt nghe"}, "Chưa có dữ liệu.")
+        st.subheader("Lượt nghe gần nhất")
+        show_table(data["recent"], EVENT_COLUMNS, "Người nghe này chưa có lượt nghe gần đây.")
+    if include_events:
+        with st.expander("Sự kiện trong HBase"):
+            if events_error:
+                st.warning(events_error)
+            else:
+                show_table(events["events"], EVENT_COLUMNS, "HBase chưa có sự kiện cho người nghe này.")
+
+
+def recommendations(base, get_json):
+    with st.form("speed_recommendations_form"):
+        left, right = st.columns([3, 1])
+        username = left.text_input("Tên người dùng Last.fm", max_chars=100).strip()
+        limit = right.selectbox("Số bài gợi ý", [5, 10, 20, 50], index=1)
+        submitted = st.form_submit_button("Xem gợi ý", type="primary")
+    if submitted:
+        st.session_state.pop("speed_recommendations", None)
+        if not username:
+            st.info("Nhập tên người dùng Last.fm.")
+            return
+        data, error = get_json(
+            base, f"users/{quote(username, safe='')}/recommendations",
+            {"k": limit, "record": 0}, timeout=4,
+        )
+        st.session_state.speed_recommendations = username, data, error
+    if "speed_recommendations" not in st.session_state:
+        return
+    username, data, error = st.session_state.speed_recommendations
+    if error:
+        st.warning(error)
+        return
+    st.subheader(f"Gợi ý cho {username}")
+    items = [dict(item, rank=rank) for rank, item in enumerate(data["items"], start=1)]
+    show_table(
+        items,
+        {"rank": "Hạng", "track": "Bài hát", "artist": "Nghệ sĩ", "album": "Album", "score": "Điểm cuối"},
+        "Chưa có bài hát để gợi ý.",
+    )
+
+
+def speed_dashboard(base, get_json):
+    if st.session_state.get("speed_api") != base:
+        for key in ("speed_trending", "speed_listener", "speed_recommendations"):
+            st.session_state.pop(key, None)
+        st.session_state.speed_api = base
+    with st.container(key="speed_sections"):
+        trending_tab, listener_tab, recommendations_tab = st.tabs(["Thịnh hành", "Người nghe", "Gợi ý"])
+    with trending_tab:
+        trending(base, get_json)
+    with listener_tab:
+        listener(base, get_json)
+    with recommendations_tab:
+        recommendations(base, get_json)

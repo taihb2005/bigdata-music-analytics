@@ -1,0 +1,212 @@
+[data-testid="stSidebar"] {
+  background: linear-gradient(165deg, #142743 0%, #0b172b 78%);
+  border-right: 1px solid #263b58;
+}
+
+[data-testid="stSidebarCollapseButton"] button,
+[data-testid="stSidebarCollapseButton"] button:hover {
+  color: #e2ebfa;
+}
+
+.dashboard-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.25rem 0.25rem 1.25rem;
+  margin-bottom: 0.15rem;
+  border-bottom: 1px solid #31425c;
+  color: #f3f7ff;
+  font-size: 1.14rem;
+  letter-spacing: -0.02em;
+}
+
+.dashboard-brand > span {
+  display: grid;
+  place-items: center;
+  width: 2.45rem;
+  height: 2.45rem;
+  border-radius: 0.8rem;
+  background: #22486e;
+  color: #bbecff;
+  font-size: 1.45rem;
+}
+
+.st-key-dashboard_nav [data-testid="stVerticalBlock"] {
+  gap: 0.5rem;
+}
+
+.st-key-dashboard_nav [data-testid="stButton"] button {
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 3.1rem;
+  padding: 0.65rem 0.9rem;
+  border: 1px solid transparent;
+  border-radius: 0.8rem;
+  background: transparent;
+  color: #cedaee;
+  text-align: left;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.st-key-dashboard_nav [data-testid="stButton"] button p {
+  font-weight: 650;
+}
+
+.st-key-dashboard_nav [data-testid="stButton"] button > div {
+  justify-content: flex-start;
+}
+
+.st-key-dashboard_nav [data-testid="stButton"] button:hover {
+  border-color: #3a5475;
+  background: #213957;
+  color: #fff;
+}
+
+.st-key-dashboard_nav [data-testid="stButton"] button[kind="primary"],
+.st-key-dashboard_nav [data-testid="stButton"] button[data-testid="stBaseButton-primary"] {
+  border-color: #578cf4;
+  background: #265bc9;
+  color: #fff;
+}
+
+.st-key-dashboard_nav [data-testid="stButton"] button:focus-visible {
+  outline: 2px solid #b0dfff;
+  outline-offset: 3px;
+}
+
+.st-key-dashboard_content h1 {
+  color: #152641;
+  font-size: clamp(2rem, 3.8vw, 3.2rem);
+  letter-spacing: -0.045em;
+  line-height: 1.15;
+}
+
+.st-key-dashboard_content h3 {
+  color: #20395b;
+  letter-spacing: -0.02em;
+}
+
+.st-key-gold_header {
+  background: linear-gradient(112deg, #fff 35%, #ecf3ff 100%);
+  border-color: #dce7f7;
+  border-radius: 1rem;
+  padding: clamp(0.9rem, 2.1vw, 1.65rem);
+}
+
+.st-key-gold_header h1 {
+  font-size: clamp(1.8rem, 3vw, 2.7rem);
+}
+
+.st-key-gold_header [data-testid="stButton"] button {
+  background: #fff;
+  border-color: #ccd9ed;
+  color: #244886;
+}
+
+.st-key-gold_header [data-testid="stButton"] button:hover {
+  background: #e4eeff;
+  border-color: #9eb8e6;
+}
+
+.st-key-gold_metrics [data-testid="stMetric"] {
+  height: 100%;
+  border-top: 3px solid #b0c8f3;
+}
+
+.st-key-gold_metrics [data-testid="stMetricValue"] {
+  font-size: clamp(1.45rem, 2.6vw, 2.15rem);
+  font-weight: 680;
+}
+
+.st-key-gold_chart_comparison [data-testid="stMetric"] {
+  container-type: inline-size;
+  padding: 0.75rem clamp(0.45rem, 0.9vw, 0.8rem);
+}
+
+.st-key-gold_chart_comparison [data-testid="stMetricValue"] {
+  font-size: clamp(0.9rem, 22cqw, 1.85rem);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+[class*="st-key-gold_chart_"],
+[class*="st-key-speed_chart_"],
+.st-key-gold_genre_filters,
+.st-key-gold_genre_table {
+  background: #fff;
+  border-color: #dce6f4;
+  border-radius: 0.9rem;
+}
+
+.st-key-gold_chart_genre_report {
+  border-top: 3px solid #9edbd5;
+  padding: clamp(0.9rem, 1.8vw, 1.4rem);
+}
+
+.st-key-gold_genre_table h3 {
+  font-size: 1.15rem;
+}
+
+.st-key-speed_chart_trending {
+  border-top: 3px solid #a8c3f5;
+  padding: clamp(0.9rem, 1.8vw, 1.35rem);
+}
+
+.st-key-speed_chart_tracks {
+  border-top: 3px solid #a8c3f5;
+}
+
+.st-key-speed_chart_artists {
+  border-top: 3px solid #96d5ce;
+}
+
+.st-key-speed_chart_albums {
+  border-top: 3px solid #c6b5ed;
+}
+
+:is(.st-key-speed_chart_tracks, .st-key-speed_chart_artists, .st-key-speed_chart_albums) h3 {
+  font-size: 1.15rem;
+}
+
+.st-key-gold_views [data-testid="stDataFrame"] {
+  border-radius: 0.65rem;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px #dce6f4;
+}
+
+.st-key-gold_views [role="tabpanel"]:not([role="tabpanel"] [role="tabpanel"]) {
+  min-height: 25rem;
+}
+
+:is(.st-key-gold_chart_hours, .st-key-gold_chart_weekdays, .st-key-gold_chart_day_types, .st-key-gold_chart_heatmap)
+:is([data-testid="stArrowVegaLiteChart"], [data-testid="stVegaLiteChart"]) {
+  min-height: 15rem;
+}
+
+:is(.st-key-gold_views, .st-key-speed_sections) [role="tablist"] {
+  gap: 0.25rem;
+  border-bottom: 1px solid #dce5f2;
+}
+
+:is(.st-key-gold_views, .st-key-speed_sections) [role="tab"] {
+  min-height: 2.9rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: 0.6rem 0.6rem 0 0;
+  color: #415775;
+}
+
+:is(.st-key-gold_views, .st-key-speed_sections) [role="tab"]:hover,
+:is(.st-key-gold_views, .st-key-speed_sections) [role="tab"][aria-selected="true"] {
+  background: #e5eeff;
+  color: #1949ac;
+}
+
+:is(.st-key-gold_views, .st-key-speed_sections) [data-baseweb="tab-highlight"] {
+  background: #265bc9;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .st-key-dashboard_nav [data-testid="stButton"] button {
+    transition: none;
+  }
+}
