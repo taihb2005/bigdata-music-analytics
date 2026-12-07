@@ -14,6 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from filelock import FileLock
 
 from batch.common.config import BatchSilverConfig
+from batch.common.spark import stop_all_sessions
 from batch.silver.delta_writer import DeltaLakeManager
 from batch.silver.job import BronzeToSilverJob
 from batch.silver.minio_sync import push_local_silver_to_minio
@@ -126,11 +127,24 @@ def main() -> None:
         config.demo_silver_base_path = args.demo_silver_path
 
     if args.command == "inspect":
-        if config.engine == "spark":
-            from batch.silver.spark_delta_writer import SparkDeltaLakeManager
+        try:
+            if config.engine == "spark":
+                from batch.silver.spark_delta_writer import SparkDeltaLakeManager
 
-            manager = SparkDeltaLakeManager(config)
-            try:
+                manager = SparkDeltaLakeManager(config)
+                try:
+                    summary = {}
+                    for tname in ALL_TABLE_SPECS:
+                        rows = manager.read_rows(tname)
+                        summary[tname] = {
+                            "version": manager.table_version(tname),
+                            "row_count": len(rows),
+                            "sample": rows[: max(0, args.sample)],
+                        }
+                finally:
+                    manager.close()
+            else:
+                manager = DeltaLakeManager(config)
                 summary = {}
                 for tname in ALL_TABLE_SPECS:
                     rows = manager.read_rows(tname)
@@ -139,20 +153,10 @@ def main() -> None:
                         "row_count": len(rows),
                         "sample": rows[: max(0, args.sample)],
                     }
-            finally:
-                manager.close()
-        else:
-            manager = DeltaLakeManager(config)
-            summary = {}
-            for tname in ALL_TABLE_SPECS:
-                rows = manager.read_rows(tname)
-                summary[tname] = {
-                    "version": manager.table_version(tname),
-                    "row_count": len(rows),
-                    "sample": rows[: max(0, args.sample)],
-                }
-        print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-        return
+            print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+            return
+        finally:
+            stop_all_sessions(shutdown_jvm=True)
 
     if args.command == "push-minio":
         config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,32 +171,26 @@ def main() -> None:
         return
 
     if args.command == "vacuum":
+        stop_all_sessions(shutdown_jvm=True)
         config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(config.lock_file_path), timeout=60):
-            if config.engine == "spark":
-                from batch.silver.spark_delta_writer import SparkDeltaLakeManager
-
-                manager = SparkDeltaLakeManager(config)
-                try:
-                    vacuum_report = manager.vacuum_silver_tables(
-                        retention_hours=config.vacuum_retention_hours,
-                        dry_run=bool(args.dry_run),
-                        include_quality=config.push_include_quality,
-                    )
-                finally:
-                    manager.close()
-            else:
+        try:
+            with FileLock(str(config.lock_file_path), timeout=60):
                 vacuum_report = DeltaLakeManager(config).vacuum_silver_tables(
                     retention_hours=config.vacuum_retention_hours,
                     dry_run=bool(args.dry_run),
                     include_quality=config.push_include_quality,
                 )
-        print(json.dumps(vacuum_report, ensure_ascii=False, indent=2), flush=True)
-        return
+            print(json.dumps(vacuum_report, ensure_ascii=False, indent=2), flush=True)
+            return
+        finally:
+            stop_all_sessions(shutdown_jvm=True)
 
-    job = BronzeToSilverJob(config=config)
-    report = job.run()
-    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), flush=True)
+    try:
+        job = BronzeToSilverJob(config=config)
+        report = job.run()
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), flush=True)
+    finally:
+        stop_all_sessions(shutdown_jvm=True)
 
 
 if __name__ == "__main__":

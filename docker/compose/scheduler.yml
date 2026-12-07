@@ -30,8 +30,8 @@ x-airflow-common: &airflow-common
     - ./airflow/logs:/opt/airflow/logs
     - ./airflow/config:/opt/airflow/config
     - ./airflow/plugins:/opt/airflow/plugins
-    - ./common:/opt/airflow/app/common
-    - ./batch:/opt/airflow/app/batch
+    - ./common:/opt/airflow/app/common:ro
+    - ./batch:/opt/airflow/app/batch:ro
     - ./data/producer:/opt/airflow/data/producer
     - ./data/delta:/opt/airflow/data/delta
     - ./dataset/users:/opt/airflow/app/dataset/users:ro

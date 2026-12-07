@@ -35,11 +35,12 @@ class SharedSparkHolder:
         return self._spark
 
     def close(self) -> None:
-        if self._spark is not None:
-            try:
-                self._spark.stop()
-            finally:
-                self._spark = None
+        from .spark import stop_all_sessions
+
+        spark_ref = self._spark
+        self._spark = None
+        if spark_ref is not None:
+            stop_all_sessions(spark_ref, shutdown_jvm=True)
 
 
 def _run_als_refresh(als_settings: Settings, spark, config: AlsConfig | None, *, force: bool = False):
@@ -59,16 +60,24 @@ def run_once(
 
     results: dict[str, object] = {}
     if target in ("all", "analytics") and analytics_store is not None:
-        spark = spark_holder.get() if engine() == "spark" else None
-        results["analytics"] = refresh_analytics(analytics_store, spark=spark)
+        try:
+            spark = spark_holder.get() if engine() == "spark" else None
+            results["analytics"] = refresh_analytics(analytics_store, spark=spark)
+        finally:
+            if target == "all":
+                # Đóng hoàn toàn SparkSession/JVM của job analytics trước khi chạy ALS
+                spark_holder.close()
 
     if target in ("all", "als") and als_settings is not None:
-        results["recommendations"] = _run_als_refresh(
-            als_settings,
-            spark=spark_holder.get(),
-            config=als_cfg,
-            force=force,
-        )
+        try:
+            results["recommendations"] = _run_als_refresh(
+                als_settings,
+                spark=spark_holder.get(),
+                config=als_cfg,
+                force=force,
+            )
+        finally:
+            spark_holder.close()
     return results
 
 

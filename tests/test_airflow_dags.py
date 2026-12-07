@@ -85,21 +85,25 @@ class AirflowTaskFunctionsTests(unittest.TestCase):
         with patch("batch.gold.catalog.Settings.from_env", return_value=fake_settings), \
              patch("batch.gold.parquet.GoldStore", return_value=fake_store), \
              patch("batch.gold.__main__.SharedSparkHolder", return_value=fake_holder), \
-             patch("batch.gold.__main__.run_once", return_value={"analytics": {"status": "published"}}) as run_mock:
+             patch("batch.gold.__main__.run_once", return_value={"analytics": {"status": "published"}}) as run_mock, \
+             patch("batch.airflow_tasks.stop_all_sessions") as stop_mock:
             res = airflow_tasks.run_gold_analytics()
 
         run_mock.assert_called_once_with("analytics", fake_store, None, fake_holder, None)
         fake_holder.close.assert_called_once_with()
+        stop_mock.assert_called_once_with(shutdown_jvm=True)
         self.assertEqual(res, {"analytics": {"status": "published"}})
 
         fake_holder_err = Mock()
         with patch("batch.gold.catalog.Settings.from_env", return_value=fake_settings), \
              patch("batch.gold.parquet.GoldStore", return_value=fake_store), \
              patch("batch.gold.__main__.SharedSparkHolder", return_value=fake_holder_err), \
-             patch("batch.gold.__main__.run_once", side_effect=RuntimeError("boom")):
+             patch("batch.gold.__main__.run_once", side_effect=RuntimeError("boom")), \
+             patch("batch.airflow_tasks.stop_all_sessions") as stop_mock_err:
             with self.assertRaises(RuntimeError):
                 airflow_tasks.run_gold_analytics()
         fake_holder_err.close.assert_called_once_with()
+        stop_mock_err.assert_called_once_with(shutdown_jvm=True)
 
     def test_run_gold_als_passes_force_and_closes_spark_holder(self):
         fake_settings = Mock()
@@ -108,12 +112,60 @@ class AirflowTaskFunctionsTests(unittest.TestCase):
         with patch("batch.gold.catalog.Settings.for_als_recommendations", return_value=fake_settings), \
              patch("batch.common.config.AlsConfig.from_env", return_value=fake_als_cfg), \
              patch("batch.gold.__main__.SharedSparkHolder", return_value=fake_holder), \
-             patch("batch.gold.__main__.run_once", return_value={"recommendations": {"status": "published"}}) as run_mock:
+             patch("batch.gold.__main__.run_once", return_value={"recommendations": {"status": "published"}}) as run_mock, \
+             patch("batch.airflow_tasks.stop_all_sessions") as stop_mock:
             res = airflow_tasks.run_gold_als(force=True)
 
         run_mock.assert_called_once_with("als", None, fake_settings, fake_holder, fake_als_cfg, force=True)
         fake_holder.close.assert_called_once_with()
+        stop_mock.assert_called_once_with(shutdown_jvm=True)
         self.assertEqual(res, {"recommendations": {"status": "published"}})
+
+    def test_run_bronze_to_silver_stops_all_spark_sessions_even_on_error(self):
+        fake_report = Mock()
+        fake_report.to_dict.return_value = {"status": "succeeded"}
+        fake_report.minio_sync = None
+        with patch("batch.silver.job.BronzeToSilverJob.run", return_value=fake_report), \
+             patch("batch.airflow_tasks.stop_all_sessions") as stop_mock:
+            res = airflow_tasks.run_bronze_to_silver(trigger_time=DEMO_TRIGGER)
+        self.assertEqual(res["status"], "succeeded")
+        stop_mock.assert_called_once_with(shutdown_jvm=True)
+
+        with patch("batch.silver.job.BronzeToSilverJob.run", side_effect=RuntimeError("silver boom")), \
+             patch("batch.airflow_tasks.stop_all_sessions") as stop_mock_err:
+            with self.assertRaises(RuntimeError):
+                airflow_tasks.run_bronze_to_silver(trigger_time=DEMO_TRIGGER)
+        stop_mock_err.assert_called_once_with(shutdown_jvm=True)
+
+    def test_vacuum_silver_tables_stops_spark_first_and_runs_delta_rs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            call_order: list[str] = []
+            fake_cfg = Mock(
+                vacuum_retention_hours=24,
+                lock_file_path=Path(tmp) / ".silver_job.lock",
+                engine="spark",
+            )
+            fake_manager = Mock()
+
+            def _vacuum_side_effect(**_kwargs):
+                call_order.append("delta_rs_vacuum")
+                return {"retention_hours": 24, "dry_run": False, "tables": {}, "total_deleted_files": 0}
+
+            fake_manager.vacuum_silver_tables.side_effect = _vacuum_side_effect
+
+            def _stop_side_effect(**_kwargs):
+                call_order.append("stop_all_sessions")
+
+            with patch("batch.airflow_tasks.stop_all_sessions", side_effect=_stop_side_effect) as stop_mock, \
+                 patch("batch.common.config.BatchSilverConfig.from_env_and_args", return_value=fake_cfg), \
+                 patch("batch.silver.delta_writer.DeltaLakeManager", return_value=fake_manager), \
+                 patch("batch.airflow_tasks.gc.collect") as gc_mock:
+                res = airflow_tasks.vacuum_silver_tables()
+
+            self.assertEqual(call_order, ["stop_all_sessions", "delta_rs_vacuum"])
+            stop_mock.assert_called_once_with(shutdown_jvm=True)
+            gc_mock.assert_called_once()
+            self.assertEqual(res["total_deleted_files"], 0)
 
     def test_cleanup_bronze_stale_tmp_invokes_minio_gc(self):
         fake_cfg = Mock(
@@ -162,7 +214,7 @@ class AirflowDagDefinitionsTests(unittest.TestCase):
             },
         )
         self.assertIn("ingest_user_shard_task.expand(shard=shards)", src)
-        self.assertIn("ingested >> drained >> silver >> vacuumed >> gold", src)
+        self.assertIn("ingested >> drained >> silver >> gold >> vacuumed", src)
 
     def test_gold_als_daily_dag_scheduled_at_0045_utc7(self):
         src = (DAGS_DIR / "music_gold_als_daily.py").read_text(encoding="utf-8")

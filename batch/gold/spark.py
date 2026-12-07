@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from batch.common.spark import session as common_session
-from batch.common.spark import spark_uri
+from batch.common.spark import spark_uri, stop_all_sessions
 from common.env import load_env, require_env
 
 
