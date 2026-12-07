@@ -11,7 +11,6 @@ from pyspark.sql import DataFrame
 
 from batch.common.config import (
     ALS_PIPELINE_VERSION,
-    DEFAULT_LEGACY_KNN_PREFIX,
     AlsConfig,
 )
 from .catalog import Settings

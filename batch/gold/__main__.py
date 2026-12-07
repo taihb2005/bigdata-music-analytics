@@ -7,7 +7,7 @@ import logging
 from common.env import load_env as load_dotenv
 
 from batch.common.config import AlsConfig
-from .als_job import purge_legacy_knn_tables, refresh_als_recommendations
+from .als_job import refresh_als_recommendations
 from .catalog import Settings
 from .job import refresh as refresh_analytics
 from .parquet import GoldStore
@@ -84,7 +84,6 @@ def run_once(
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "purge-knn"))
     parser.add_argument(
         "--target",
         choices=("all", "analytics", "als"),
@@ -99,11 +98,6 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-
-    if args.command == "purge-knn":
-        summary = purge_legacy_knn_tables(Settings.for_als_recommendations())
-        logging.info("Purged legacy Item-KNN Gold tables: %s", summary)
-        return
 
     base_settings = Settings.from_env()
     analytics_store = GoldStore(base_settings) if args.target in ("all", "analytics") else None
