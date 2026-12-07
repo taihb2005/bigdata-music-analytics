@@ -27,6 +27,8 @@ networks:
     driver: bridge
 
 volumes:
+  bpr_pgdata:
+  ollama_models:
   kafka_data:
     external: true
     name: batch_kafka_data
@@ -34,6 +36,7 @@ volumes:
     external: true
     name: batch_minio_data
   redis_data:
+  redis_speed_data:
   airflow_postgres_data:
   hbase_data_v2:
   hbase_zk:

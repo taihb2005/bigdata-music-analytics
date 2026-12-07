@@ -13,7 +13,7 @@ bigdata-music-analytics/
 │   ├── silver/                 # Làm sạch, kiểm định chất lượng & ghi bảng hình sao Delta Lake
 │   ├── gold/                   # Tổng hợp phân tích thói quen nghe nhạc (Worker, API & UI riêng)
 │   ├── datalake/               # Client giao tiếp MinIO / S3 & lưu trữ giả lập phục vụ kiểm thử
-│   ├── scheduler/              # Lập lịch tự động hàng giờ bằng Celery Beat & Celery Workers
+│   ├── airflow_tasks.py        # Hàm xử lý cho các DAG batch trong airflow/dags/
 │   ├── common/                 # Cấu hình dùng chung, chuẩn hóa văn bản & sinh khóa cho Batch
 │   ├── crawl.py                # Entrypoint CLI chạy nhanh công cụ crawler Last.fm
 │   ├── Dockerfile              # Image Docker cho toàn bộ dịch vụ Ingestion, Bronze & Silver
@@ -44,7 +44,7 @@ bigdata-music-analytics/
 │   └── LastFM User Charts.xlsx # Bảng danh sách user gốc ban đầu
 │
 ├── data/                       # Dữ liệu phát sinh trong quá trình vận hành (gitignored)
-│   ├── producer/               # Bản lưu các đợt chạy producer (runs/) & lịch Celery Beat
+│   ├── producer/               # Bản lưu các đợt chạy producer (runs/)
 │   └── delta/                  # Các bảng Delta Lake tầng Silver & Quality khi chạy local
 │
 ├── docs/                       # Tài liệu kiến trúc, hợp đồng dữ liệu & hướng dẫn vận hành
@@ -107,8 +107,8 @@ Thực hiện thu thập định kỳ theo cửa sổ giờ, lưu trữ bất bi
   * `catalog.py`, `parquet.py`: Xuất kết quả dưới dạng Parquet bất biến lên MinIO (`s3a://gold/batch_analysis/<run_id>/`) và công bố `_manifest.json` chỉ khi toàn bộ bảng đã ghi hoàn tất.
   * `api.py`: HTTP server nhẹ đọc trực tiếp các trang Parquet của lần xuất Gold hoàn tất mới nhất.
   * `dashboard.py`: Giao diện Streamlit chuyên biệt trực quan hóa các bảng và biểu đồ nhiệt (7 × 24) của tầng Gold.
-* **`batch/scheduler/`** — **Lập lịch tự động:**
-  * `celery_app.py`, `tasks.py`: Cấu hình Celery Beat kích hoạt tự động hàng giờ để đẩy task thu thập (`lastfm_ingestion`) và task làm sạch (`silver_cleaning`) qua Redis broker.
+* **`airflow/dags/`** chứa lịch thu thập, xử lý Silver/Gold, train ALS/BPR cho speed và đồng bộ embedding.
+  * `music_speed_models_daily` gọi `batch/gold/recommendation/job.py`. `music_track_embeddings_hourly` gọi `batch/embeddings.py`.
 * **`batch/datalake/`** (`storage.py`): Wrapper thống nhất thao tác upload/download/list trên MinIO S3, ổ đĩa local và bộ nhớ giả lập cho unit test.
 * **`batch/common/`**: Chứa `config.py` (quản lý cấu hình tập trung từ biến môi trường và CLI), `ids.py` (chuẩn hóa tên & sinh khóa thực thể) và `fact_listen.py` (ánh xạ dòng sự kiện phẳng).
 

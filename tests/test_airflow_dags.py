@@ -192,6 +192,24 @@ class AirflowTaskFunctionsTests(unittest.TestCase):
 
 
 class AirflowDagDefinitionsTests(unittest.TestCase):
+    def test_speed_models_and_embeddings_keep_their_schedules(self):
+        cases = (
+            ("music_speed_models_daily", "0 9 * * *", "Asia/Ho_Chi_Minh", "train_speed_models", "gold"),
+            ("music_track_embeddings_hourly", "45 * * * *", "UTC", "sync_track_embeddings", "default"),
+            ("music_gold_bpr_daily", "45 0 * * *", "Asia/Ho_Chi_Minh", "publish_bpr", "default"),
+        )
+        for dag_id, schedule, timezone, task_id, queue in cases:
+            with self.subTest(dag_id=dag_id):
+                src = (DAGS_DIR / f"{dag_id}.py").read_text(encoding="utf-8")
+                kwargs = _dag_decorator_kwargs(src)
+                self.assertEqual(kwargs["dag_id"], dag_id)
+                self.assertEqual(kwargs["schedule"], schedule)
+                self.assertIn(f"tz='{timezone}'", str(kwargs["start_date"]))
+                self.assertFalse(kwargs["catchup"])
+                self.assertFalse(kwargs["is_paused_upon_creation"])
+                self.assertEqual(kwargs["max_active_runs"], 1)
+                self.assertEqual(_task_decorator_queues(src), {task_id: queue})
+
     def test_hourly_batch_dag_definition_and_queues(self):
         src = (DAGS_DIR / "music_batch_hourly.py").read_text(encoding="utf-8")
         kwargs = _dag_decorator_kwargs(src)

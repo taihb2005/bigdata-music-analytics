@@ -2,8 +2,8 @@
 
 Bỏ qua nếu không kết nối được. Dùng database 15 và XÓA SẠCH nó trước mỗi test.
 
-  docker compose up -d redis
-  INTEGRATION_REDIS_URL=redis://localhost:6379/15 python -m unittest tests.test_integration_redis
+  docker compose up -d redis-speed
+  INTEGRATION_REDIS_URL=redis://localhost:6380/15 python -m unittest tests.test_integration_redis
 (mật khẩu lấy từ REDIS_PASSWORD trong .env)
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from tests.fakes import FakeConnection, FakeProducer
 from tests.test_fixes import NOW, make_event
 from tests.test_review_fixes import track_result
 
-URL = os.getenv("INTEGRATION_REDIS_URL", "redis://localhost:6379/15")
+URL = os.getenv("INTEGRATION_REDIS_URL", "redis://localhost:6380/15")
 
 
 def connect():
@@ -71,6 +71,13 @@ class RealRedisTests(unittest.TestCase):
         analytics = read_user_analytics(REDIS, "alice")
         self.assertEqual(analytics["summary"]["listening_ms"], "180000")
         self.assertEqual([item["duration_ms"] for item in analytics["recent"] if item["track"] == "Song"], [180000])
+
+        # Mốc "gần đây": lượt nghe sớm nhất theo lúc nghe, kể cả khi event đó đến sau cùng.
+        self.assertEqual(analytics["summary"]["first_played_epoch"], str(NOW - 100))
+        self.run_events([make_event(track="Early", uts=NOW - 900)])
+        scope = read_user_analytics(REDIS, "alice")["scope"]
+        self.assertEqual(read_user_analytics(REDIS, "alice")["summary"]["first_played_epoch"], str(NOW - 900))
+        self.assertEqual((scope["label"], scope["retention_days"]), ("gần đây", 90))
 
         no_ttl = [key for key in REDIS.scan_iter("*") if REDIS.ttl(key) == -1]
         self.assertEqual(no_ttl, [])

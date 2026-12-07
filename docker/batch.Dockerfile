@@ -14,10 +14,15 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc-dev \
     && pip install --no-cache-dir -r /tmp/requirements/batch.txt \
     && apt-get purge -y --auto-remove gcc libc-dev \
+    && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/* /tmp/requirements
 
 COPY common /app/common
 COPY batch /app/batch
+# Task train_models import lười `stream.*` (ghi điểm model vào Redis speed). Celery chỉ thêm CWD vào sys.path
+# lúc nạp app rồi gỡ ra, nên cần /app cố định trên path.
+COPY stream /app/stream
+ENV PYTHONPATH=/app
 COPY dataset/users /app/dataset/users
 COPY tests /app/tests
 

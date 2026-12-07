@@ -221,8 +221,32 @@ def genre_dashboard(base, manifest):
         right.button("Trang sau", disabled=data["next_offset"] is None, on_click=move_genre_page, args=(size,))
 
 
+def recommendation_dashboard(base):
+    algorithm = st.radio("Mô hình", ["ALS", "BPR"], horizontal=True)
+    user_id = st.text_input("ID người nghe", key="rec_user_id").strip()
+    if not user_id:
+        return
+    data, error = get_json(base, "batch/gold/recommendations/user_recommendations",
+                           {"algorithm": algorithm.lower(), "user_id": user_id, "limit": 1000})
+    if error:
+        st.warning(error)
+        return
+    if not data["rows"]:
+        st.info(f"Chưa có gợi ý {algorithm} cho người nghe này.")
+        return
+    frame = pd.DataFrame(data["rows"]).sort_values("rank")
+    st.dataframe(frame[["rank", "track_name", "artist_name"]].rename(columns={
+        "rank": "Hạng", "track_name": "Tên bài hát", "artist_name": "Nghệ sĩ",
+    }), hide_index=True)
+
+
 def gold_dashboard(base):
-    st.title("Thói quen nghe nhạc theo ngày")
+    st.title("Phân tích nghe nhạc")
+    view = st.radio("Phân tích", ["Giờ và thứ trong tuần", "Ngày thường và cuối tuần",
+                                  "Thể loại ưa thích", "Gợi ý bài hát"], horizontal=True)
+    if view == "Gợi ý bài hát":
+        recommendation_dashboard(base)
+        return
     refresh = st.button("Làm mới kết quả Gold", help="Đọc lần xuất hoàn tất mới nhất từ API")
     manifest = st.session_state.get("gold_manifest", {})
     if refresh or st.session_state.get("gold_api") != base or "weekday_hour_distribution" not in manifest.get("tables", {}):
@@ -234,7 +258,6 @@ def gold_dashboard(base):
         st.session_state.gold_manifest = manifest
     source = manifest["source"]
     st.caption(f"{source['rows']:,} lượt nghe · Silver v{source['version']} · Hoàn tất {manifest['completed_at_utc']}")
-    view = st.radio("Phân tích", ["Giờ và thứ trong tuần", "Ngày thường và cuối tuần", "Thể loại ưa thích"], horizontal=True)
     if view == "Thể loại ưa thích":
         genre_dashboard(base, manifest)
         return

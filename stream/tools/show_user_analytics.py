@@ -22,7 +22,7 @@ def parse_args() -> argparse.Namespace:
         description="Hiển thị thống kê realtime của một người dùng từ Redis."
     )
     parser.add_argument("--username", required=True)
-    parser.add_argument("--redis-url", default=os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+    parser.add_argument("--redis-url", default=os.getenv("REDIS_URL", "redis://localhost:6380/0"))
     parser.add_argument("--top", type=int, default=10)
     parser.add_argument("--recent", type=int, default=10)
     return parser.parse_args()
