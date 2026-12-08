@@ -1,4 +1,4 @@
-"""Exercise notebook inference and the same HTTP entry point as Docker Compose."""
+"""Exercise Silver-trained BPR publication and the Compose HTTP entry point."""
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 import json
@@ -11,42 +11,105 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-import numpy as np
 import pyarrow as pa
 from deltalake import CommitProperties, write_deltalake
 
-from batch.gold.bpr_job import recommendation_batches, SCHEMA
-from batch.gold.bpr_model import load_bpr, recommend_bpr
+from batch.datalake.storage import LocalDiskStorageClient
+from batch.gold import bpr_job
+from batch.gold.bpr_job import SCHEMA
 from batch.gold.catalog import Settings
 from batch.gold.delta_recommendations import DeltaRecommendationStore
+from batch.gold.recommendation import job
+from batch.gold.recommendation.interactions import read_silver_table
+from stream.processing.model_scores import load_model_scores, model_scores_key
+from stream.processing.recommend_store import POP_LATEST_KEY, pop_key
+from tests.fakes import FakeRedis
 
 
 class BprTests(unittest.TestCase):
-    def test_export_uses_every_model_user_masks_seen_and_preserves_names(self):
-        tracks = [f"t{i:02d}" for i in range(13)]
-        names = [f"Bài {i} (Live) feat. X" for i in range(13)]
-        def pack(values):
-            return np.frombuffer(json.dumps(values, ensure_ascii=False).encode(), np.uint8)
+    def test_gold_and_speed_share_silver_model_even_after_redis_retry(self):
+        from api.server import AnalyticsReader
 
+        tracks = [f"t{i:02d}" for i in range(13)]
+        listens = {"alice": tracks[:1], "bob": tracks[1:7], "carol": tracks[6:], "all": tracks}
+        silver = pa.Table.from_pylist([
+            {"user_id": user, "track_id": track, "track_name": f"Bài {track}", "artist_name": f"Nghệ sĩ {track}",
+             "album_name": "Album", "artist_id": f"a:{track}", "listened_at": 10}
+            for user, history in listens.items() for track in history
+        ])
+        speed = FakeRedis()
+        for model in ("als", "bpr"):
+            speed.zadd(model_scores_key("removed", model), {"old": 0.5})
+        speed.zadd(model_scores_key("all", "bpr"), {"heard": 1.0})
+        env = {"RECOMMENDATION_BPR_FACTORS": "4", "RECOMMENDATION_BPR_ITERATIONS": "5",
+               "RECOMMENDATION_THREADS": "1", "MINIO_GOLD_BUCKET": "gold",
+               "BPR_POSTGRES_HOST": "pg", "BPR_POSTGRES_PASSWORD": "test",
+               "RECOMMENDATION_GOLD_PREFIX": "recommendation"}
         with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "listening_bpr.npz"
-            np.savez_compressed(path, user_ids=["a", "b", "c"], track_ids=tracks,
-                                artist_names=pack(["Nghệ sĩ & Y"] * 13), track_names=pack(names),
-                                item_factors=np.array([[i, 1] for i in range(13)], dtype="float32"),
-                                user_factors=np.array([[1, 0], [0, 1], [1, 0]], dtype="float32"),
-                                seen_offsets=[0, 1, 12, 25], seen_indices=[12, *range(11), *range(13)],
-                                popularity=np.arange(13))
-            model = load_bpr(path)
-            with patch("batch.gold.bpr_job.recommend_bpr", wraps=recommend_bpr) as infer:
-                rows = pa.Table.from_batches(recommendation_batches(model), schema=SCHEMA).to_pylist()
-            self.assertEqual([call.args[1] for call in infer.call_args_list], ["a", "b", "c"])
-            self.assertTrue(all(call.kwargs == {"k": 10} for call in infer.call_args_list))
-        self.assertEqual([r["track_id"] for r in rows], tracks[11:1:-1] + tracks[11:])
-        self.assertEqual([r["rank"] for r in rows], [*range(1, 11), 1, 2])
-        self.assertEqual([r["user_id"] for r in rows], ["a"] * 10 + ["b"] * 2)
-        self.assertEqual(rows[0]["track_name"], names[11])
-        self.assertEqual(rows[0]["artist_name"], "Nghệ sĩ & Y")
-        self.assertEqual(rows[0]["score"], 11)
+            root = Path(tmp)
+            write_deltalake(root / "silver", silver)
+            storage = LocalDiskStorageClient(root)
+            settings = Settings("localhost", False, "test", "test", "gold", "bpr", str(root / "silver"))
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(Settings, "for_bpr_recommendations", return_value=settings),
+                patch.object(Settings, "delta_uri", return_value=str(root / "gold" / "bpr")),
+                patch.object(job.MinioConfig, "from_env"),
+                patch.object(job, "MinioStorageClient", return_value=storage),
+                patch.object(bpr_job, "MinioStorageClient", return_value=storage),
+                patch.object(job, "read_silver_table_from_minio", side_effect=lambda *a, columns, **kw:
+                             read_silver_table(str(root / "silver"), columns)),
+                patch.object(job, "train_model", wraps=job.train_model) as train,
+                patch.object(bpr_job.psycopg, "connect") as postgres,
+                patch.object(bpr_job, "register_vector"),
+                patch.object(job.Redis, "from_url", return_value=speed),
+            ):
+                with patch.object(bpr_job, "refresh_speed_scores", side_effect=ConnectionError("Redis down")):
+                    with self.assertRaises(ConnectionError):
+                        bpr_job.refresh_bpr_recommendations(123)
+                store = DeltaRecommendationStore(settings, algorithm="bpr")
+                snapshot = store.latest()
+                rows = store.page(snapshot, "user_recommendations", 0, 50, user_id="alice")["rows"]
+                report = bpr_job.refresh_bpr_recommendations(123)
+                self.assertEqual(report["run_id"], snapshot["run_id"])
+                self.assertEqual(store.latest()["delta_version"], snapshot["delta_version"])
+                self.assertEqual(bpr_job.refresh_bpr_recommendations(122)["status"], "superseded")
+                train.assert_called_once()
+                postgres.assert_called_once()
+                cur = postgres.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+                writes = cur.copy.return_value.__enter__.return_value.write_row.call_args_list
+                factors = {}
+                for call in writes:
+                    digest, key, vector = call.args[0]
+                    self.assertEqual(digest, snapshot["model_sha256"])
+                    factors[key] = vector
+                self.assertEqual(set(factors), set(listens) | set(tracks))
+                self.assertAlmostEqual(float(factors["alice"] @ factors[rows[0]["track_id"]]), rows[0]["score"])
+
+                scores = load_model_scores(speed, "alice", model="bpr")
+                self.assertEqual(set(scores), set(tracks[1:]))
+                self.assertEqual([row["rank"] for row in rows], list(range(1, 11)))
+                self.assertEqual([row["score"] for row in rows], sorted(scores.values(), reverse=True)[:10])
+                for row in rows:
+                    self.assertEqual(row["score"], scores[row["track_id"]])
+                    self.assertEqual(row["track_name"], f"Bài {row['track_id']}")
+                self.assertFalse(load_model_scores(speed, "all", model="bpr"))
+                self.assertFalse(load_model_scores(speed, "removed", model="bpr"))
+                self.assertTrue(load_model_scores(speed, "removed", model="als"))
+                trending = rows[1]["track_id"]
+                speed.zadd(POP_LATEST_KEY, {"latest": 3600})
+                speed.zadd(pop_key(3600), {trending: 1})
+                result = AnalyticsReader(speed).route("/users/alice/recommendations", {"record": ["0"]})
+                self.assertEqual(result["rerank_model"], "bpr")
+                first = result["items"][0]
+                self.assertEqual(first["track_id"], trending)
+                self.assertEqual(first["score"], round(0.7 + 0.3 * scores[trending] / max(scores.values()), 4))
+
+                bpr_job.refresh_bpr_recommendations(124, top_n=1)
+                new_rows = store.page(store.latest(), "user_recommendations", 0, 50, user_id="alice")["rows"]
+                self.assertEqual(len(new_rows), 10)
+                self.assertEqual(load_model_scores(speed, "alice", model="bpr"),
+                                 {new_rows[0]["track_id"]: new_rows[0]["score"]})
 
     def test_compose_entry_point_serves_both_delta_tables(self):
         run = "20261207T004500000000Z_12345678"

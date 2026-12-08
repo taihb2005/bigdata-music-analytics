@@ -39,6 +39,7 @@ class DeltaRecommendationStore:
             if commit["version"] != dt.version():
                 dt = self._open_table(commit["version"])
             info = {key: commit[key] for key in ("run_id", "generated_at_utc", "model_sha256")}
+            info.update({key: commit[key] for key in ("training_epoch", "scores_object") if key in commit})
         else:
             fields = ["run_id", "run_date", "generated_at_utc", "silver_version"]
             rows = dt.to_pyarrow_dataset().head(1, columns=fields).to_pylist()

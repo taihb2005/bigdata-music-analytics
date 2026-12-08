@@ -1,4 +1,4 @@
-"""Train ALS/BPR for the speed API at 09:00 Vietnam time."""
+"""Train the Speed ALS model at 09:00 Vietnam time. The BPR DAG publishes BPR."""
 from datetime import timedelta
 
 import pendulum
@@ -17,10 +17,10 @@ from airflow.sdk import dag, get_current_context, task
 def music_speed_models_daily():
     @task(queue="gold", retries=3, retry_delay=timedelta(minutes=1), retry_exponential_backoff=True)
     def train_speed_models():
-        from batch.gold.recommendation.job import train_recommendation_models
+        from batch.gold.recommendation.job import train_speed_als
 
         run = get_current_context()["dag_run"]
-        return train_recommendation_models(run_epoch=int(run.start_date.timestamp()))
+        return train_speed_als(run_epoch=int(run.start_date.timestamp()))
 
     train_speed_models()
 

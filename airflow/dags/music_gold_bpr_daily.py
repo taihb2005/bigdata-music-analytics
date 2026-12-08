@@ -1,8 +1,8 @@
-"""Publish the pretrained BPR model independently of the Spark ALS DAG."""
+"""Train the BPR model shared by the Gold dashboard and Speed API."""
 from datetime import timedelta
 
 import pendulum
-from airflow.sdk import dag, task
+from airflow.sdk import dag, get_current_context, task
 
 
 @dag(
@@ -19,7 +19,8 @@ def music_gold_bpr_daily():
     def publish_bpr():
         from batch.gold.bpr_job import refresh_bpr_recommendations
 
-        return refresh_bpr_recommendations()
+        run = get_current_context()["dag_run"]
+        return refresh_bpr_recommendations(run_epoch=int(run.start_date.timestamp()))
 
     publish_bpr()
 

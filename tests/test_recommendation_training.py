@@ -42,7 +42,7 @@ class InteractionMatrixTests(unittest.TestCase):
 
         table = pa.Table.from_pylist([
             {"track_id": "t:1", "track_name": "Old", "artist_name": "X", "album_name": "", "artist_id": "a:x", "listened_at": 1},
-            {"track_id": "t:1", "track_name": "New", "artist_name": "X", "album_name": "LP", "artist_id": "a:x", "listened_at": 2},
+            {"track_id": " t:1 ", "track_name": "New", "artist_name": "X", "album_name": "LP", "artist_id": "a:x", "listened_at": 2},
             {"track_id": "t:2", "track_name": "Other", "artist_name": "Y", "album_name": "", "artist_id": "a:y", "listened_at": 1},
         ])
         meta = track_metadata_from_arrow(table, ["t:1"])
@@ -97,7 +97,7 @@ class ModelParamsFromEnvTests(unittest.TestCase):
 
 
 class SpeedModelJobTests(unittest.TestCase):
-    def test_both_models_publish_to_speed_redis_and_their_own_gold_prefix(self):
+    def test_speed_als_job_publishes_only_als_to_redis_and_its_gold_prefix(self):
         import os
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -128,15 +128,15 @@ class SpeedModelJobTests(unittest.TestCase):
             patch.object(job, "read_silver_table_from_minio", return_value=table),
             patch.object(job.Redis, "from_url", return_value=speed) as connect,
         ):
-            report = job.train_recommendation_models(run_epoch=123, top_n=1)
-            retry = job.train_recommendation_models(run_epoch=123, top_n=1)
+            report = job.train_speed_als(run_epoch=123, top_n=1)
+            retry = job.train_speed_als(run_epoch=123, top_n=1)
             self.assertEqual(report["models"], retry["models"])
             connect.assert_called_with(env["SPEED_REDIS_URL"], password="test", decode_responses=True)
-            for model in ("als", "bpr"):
-                output_dir = Path(tmp, "gold", "speed-models", model, "123")
-                self.assertTrue((output_dir / "_manifest.json").is_file())
-                self.assertTrue((output_dir / f"{model}_recommendations.parquet").is_file())
-                self.assertTrue(load_model_scores(speed, "alice", model=model))
+            output_dir = Path(tmp, "gold", "speed-models", "als", "123")
+            self.assertTrue((output_dir / "_manifest.json").is_file())
+            self.assertTrue((output_dir / "als_recommendations.parquet").is_file())
+            self.assertTrue(load_model_scores(speed, "alice", model="als"))
+            self.assertFalse(load_model_scores(speed, "alice", model="bpr"))
             self.assertFalse(Path(tmp, "gold", "batch_analysis").exists())
 
 

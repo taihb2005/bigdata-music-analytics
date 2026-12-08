@@ -13,7 +13,8 @@ def model_scores_key(username: str, model: str = "als") -> str:
     return f"{REC}:model:{model.lower()}:user:{user_key(username)}"
 
 
-def store_model_scores(client, rows: Iterable[Mapping[str, object]], *, model: str = "als", ttl_seconds: int = 7 * 86400) -> int:
+def store_model_scores(client, rows: Iterable[Mapping[str, object]], *, model: str = "als",
+                       ttl_seconds: int = 7 * 86400, replace_all: bool = False) -> int:
     """Store exported Top-N rows in Redis sorted sets, replacing the prior model run."""
     grouped: dict[str, dict[str, float]] = {}
     for row in rows:
@@ -21,7 +22,12 @@ def store_model_scores(client, rows: Iterable[Mapping[str, object]], *, model: s
         track = str(row.get("track_id", "")).strip()
         if user and track:
             grouped.setdefault(user, {})[track] = float(row.get("score", 0.0))
-    pipe = client.pipeline(transaction=False)
+    pipe = client.pipeline(transaction=replace_all)
+    if replace_all:
+        current = {model_scores_key(user, model) for user in grouped}
+        stale = set(client.scan_iter(match=model_scores_key("*", model), count=1000)) - current
+        if stale:
+            pipe.delete(*stale)
     for user, scores in grouped.items():
         key = model_scores_key(user, model)
         pipe.delete(key)

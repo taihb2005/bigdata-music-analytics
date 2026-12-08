@@ -1,12 +1,10 @@
 # Luồng Recommendation hiện tại
 
-Branch áp dụng: `feat/recommendation`
-
 Hệ thống gợi ý là hybrid: **batch** train ALS/BPR trên toàn bộ lịch sử mỗi ngày; **speed** cập nhật đồ thị
 "nghe cùng nhau" theo từng lượt nghe. API trộn hai nguồn, rồi giảm điểm các bài gợi ý user vừa bấm nghe.
 
 ```text
-BATCH (mỗi ngày 02:00 UTC)                     SPEED (mỗi micro-batch)
+BATCH (mỗi ngày)                               SPEED (mỗi micro-batch)
 Silver fact_listen (Delta trên MinIO)          Kafka: lượt nghe mới
         │ đọc thẳng Delta, chỉ cột cần                 │
         ▼                                              ▼
@@ -27,7 +25,8 @@ Train ALS + BPR (implicit, CPU)                        │  nghe đúng bài v�
 
 ## 1. Batch: train ALS/BPR
 
-DAG Airflow `music_speed_models_daily` chạy lúc 09:00 giờ Việt Nam hằng ngày trên queue `gold`.
+DAG `music_gold_bpr_daily` train BPR lúc 00:45 trên queue `default`. DAG
+`music_speed_models_daily` train ALS lúc 09:00 trên queue `gold`. Cả hai dùng giờ Việt Nam.
 
 1. Đọc **bản hiện hành** của bảng Delta `s3://silver/fact_listen` thẳng qua S3 (`deltalake`), chỉ các cột
    `user_id, track_id, track_name, artist_name, album_name, artist_id, listened_at`. Delta log quyết định file
@@ -39,7 +38,9 @@ DAG Airflow `music_speed_models_daily` chạy lúc 09:00 giờ Việt Nam hằng
    (`filter_already_liked_items`).
 4. Ghi artifact vào Gold: `s3://gold/recommendation/<model>/<epoch>/` gồm `<model>_recommendations.parquet`,
    `user_mapping.json`, `track_mapping.json`, `_manifest.json`.
-5. Nạp Top-N vào Redis speed (thay hẳn lần chạy trước, TTL 7 ngày).
+5. Với BPR, lưu factors vào pgvector và ghi tối đa 10 bài đứng đầu của mỗi user cùng điểm BPR gốc
+   vào bảng Delta `MINIO_GOLD_BPR_PREFIX`. Nạp Top-N vào Redis speed (TTL 7 ngày). Gold lưu
+   đường dẫn Parquet của lần train để có thể nạp lại đúng điểm nếu bước Redis cần chạy lại.
 6. Ghi metadata (tên bài, nghệ sĩ, album) cho các bài model gợi ý mà Redis speed **chưa có** (không ghi đè
    metadata realtime). Trước đây ~5% bài model gợi ý bị API bỏ qua vì thiếu metadata.
 
@@ -76,7 +77,7 @@ Mọi tham số train đều đặt được riêng cho từng model bằng `REC
 `DEFAULT_PARAMS` trong `batch/gold/recommendation/trainer.py` (hàm `model_params_from_env`, `evaluate_recs
 --models` cũng dùng hàm này). Vì vậy `RECOMMENDATION_ITERATIONS` cũ vẫn có tác dụng nếu không đặt biến riêng.
 (Trước đây compose luôn đặt biến này bằng 20 nên BPR chỉ chạy 20 vòng thay vì 100.) Biến mới chỉ cần thêm vào
-`.env` của `airflow-spark-worker`.
+`.env` của Airflow worker chạy model tương ứng.
 
 ## 2. Triển khai
 
@@ -319,6 +320,8 @@ python -m stream.tools.evaluate_recs --file data/replay/bronze_team.jsonl --mode
 docker compose --profile all up -d --build
 
 # Chạy thêm một lượt train và kiểm tra trạng thái trong Airflow
+docker compose exec airflow-scheduler airflow dags trigger music_gold_bpr_daily
+docker compose exec airflow-scheduler airflow dags list-runs music_gold_bpr_daily
 docker compose exec airflow-scheduler airflow dags trigger music_speed_models_daily
 docker compose exec airflow-scheduler airflow dags list-runs music_speed_models_daily
 
