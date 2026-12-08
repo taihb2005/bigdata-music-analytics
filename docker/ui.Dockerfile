@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir -r /tmp/requirements/ui.txt \
     && rm -rf /tmp/requirements
 
 COPY ui /app/ui
+COPY .streamlit /app/.streamlit
 COPY batch/gold/dashboard.py /app/batch/gold/dashboard.py
 
 CMD ["python", "-m", "streamlit", "run", "ui/app.py", "--server.address=0.0.0.0", "--server.headless=true"]

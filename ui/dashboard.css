@@ -1,11 +1,64 @@
+[data-testid="stHeader"] {
+  height: 0;
+  overflow: visible;
+  background: transparent;
+  pointer-events: none;
+}
+
+[data-testid="stAppDeployButton"],
+[data-testid="stMainMenu"],
+[data-testid="stToolbarActions"],
+[data-testid="stStatusWidget"],
+[data-testid="stDecoration"] {
+  display: none;
+}
+
+[data-testid="stToolbar"] {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+[data-testid="stExpandSidebarButton"] {
+  position: fixed;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 1001;
+  visibility: visible;
+  box-shadow: 0 2px 8px #14274340;
+}
+
 [data-testid="stSidebar"] {
   background: linear-gradient(165deg, #142743 0%, #0b172b 78%);
   border-right: 1px solid #263b58;
 }
 
 [data-testid="stSidebarCollapseButton"] button,
-[data-testid="stSidebarCollapseButton"] button:hover {
-  color: #e2ebfa;
+[data-testid="stExpandSidebarButton"] {
+  min-width: 2.65rem;
+  min-height: 2.65rem;
+  border: 1px solid #7296c1;
+  border-radius: 0.7rem;
+  background: #22486e;
+  color: #fff;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+[data-testid="stSidebarCollapseButton"] button:hover,
+[data-testid="stExpandSidebarButton"]:hover {
+  background: #326393;
+  border-color: #b0dfff;
+  color: #fff;
+}
+
+[data-testid="stSidebarCollapseButton"] [data-testid="stIconMaterial"],
+[data-testid="stExpandSidebarButton"] [data-testid="stIconMaterial"],
+.st-key-dashboard_nav [data-testid="stIconMaterial"] {
+  color: #fff;
+  font-size: 1.55rem;
+  font-variation-settings: "FILL" 1, "wght" 650;
+  opacity: 1;
 }
 
 .dashboard-brand {

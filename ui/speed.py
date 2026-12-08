@@ -1,7 +1,10 @@
 """Streamlit views for realtime listening analytics and recommendations."""
 from __future__ import annotations
 
+import json
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 import altair as alt
 import pandas as pd
@@ -140,14 +143,14 @@ def listener(base, get_json):
         cols[2].metric("Thời lượng có ghi nhận", f"{int(summary.get('listening_ms') or 0) / 60_000:,.1f} phút")
         if description := data.get("scope", {}).get("description"):
             st.caption(description)
-        for column, (kind, category) in zip(st.columns(3), KINDS.items()):
-            with column.container(key=f"speed_chart_{category}", border=True):
+        for kind, category in KINDS.items():
+            with st.container(key=f"speed_chart_{category}", border=True):
                 st.subheader(f"Top {kind.lower()}")
                 items = data[f"top_{category}"]
                 if not items:
                     st.info("Chưa có dữ liệu.")
                     continue
-                ranking_chart(items, kind, compact=True)
+                ranking_chart(items, kind)
                 with st.expander("Xem số liệu"):
                     show_table(items, {"name": kind, "plays": "Lượt nghe"}, "Chưa có dữ liệu.")
         st.subheader("Lượt nghe gần nhất")
@@ -168,6 +171,7 @@ def recommendations(base, get_json):
         submitted = st.form_submit_button("Xem gợi ý", type="primary")
     if submitted:
         st.session_state.pop("speed_recommendations", None)
+        st.session_state.pop("speed_click_comparison", None)
         if not username:
             st.info("Nhập tên người dùng Last.fm.")
             return
@@ -183,17 +187,68 @@ def recommendations(base, get_json):
         st.warning(error)
         return
     st.subheader(f"Gợi ý cho {username}")
+    comparison = st.session_state.get("speed_click_comparison")
+    if comparison and comparison["username"] == username:
+        st.success(f"Đã ghi nhận bấm nghe: {comparison['track']} · {comparison['artist']}")
+        show_table(
+            comparison["rows"],
+            {"stage": "Thời điểm", "rank": "Thứ hạng", "score": "Điểm cuối"},
+            "",
+        )
+        st.caption("Danh sách bên dưới đã được tải lại từ API sau khi bấm nghe.")
     items = [dict(item, rank=rank) for rank, item in enumerate(data["items"], start=1)]
     show_table(
         items,
         {"rank": "Hạng", "track": "Bài hát", "artist": "Nghệ sĩ", "album": "Album", "score": "Điểm cuối"},
         "Chưa có bài hát để gợi ý.",
     )
+    if not items:
+        return
+    by_id = {item["track_id"]: item for item in items}
+    selected_id = st.selectbox(
+        "Chọn bài để nghe", list(by_id),
+        format_func=lambda track_id: (
+            f"#{by_id[track_id]['rank']} · {by_id[track_id]['track']} — {by_id[track_id]['artist']}"
+        ),
+        key=f"speed_click_track_{username}",
+    )
+    if st.button("Bấm nghe", icon=":material/play_arrow:", type="primary"):
+        selected = by_id[selected_id]
+        path = f"users/{quote(username, safe='')}/recommendations"
+        request = Request(
+            f"{base.rstrip('/')}/{path}/click",
+            data=json.dumps({"track_id": selected_id}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        try:
+            with urlopen(request, timeout=4) as response:
+                json.load(response)
+        except (HTTPError, URLError, TimeoutError, ValueError) as exc:
+            st.error(f"Chưa ghi nhận được lần bấm nghe: {exc}")
+            return
+        updated, fetch_error = get_json(base, path, {"k": len(items), "record": 0}, timeout=4)
+        if fetch_error:
+            st.warning(f"Đã ghi nhận bấm nghe. Chưa tải lại được gợi ý: {fetch_error}")
+            return
+        match = next(((rank, item) for rank, item in enumerate(updated["items"], 1)
+                      if item["track_id"] == selected_id), None)
+        rows = [
+            {"stage": "Trước khi bấm", "rank": str(selected["rank"]),
+             "score": selected["score"], "penalty": f"{selected.get('penalty', 0):.0%}"},
+            {"stage": "Sau khi bấm", "rank": str(match[0]) if match else f"Ngoài top {len(items)}",
+             "score": match[1]["score"] if match else None,
+             "penalty": f"{match[1].get('penalty', 0):.0%}" if match else "80%"},
+        ]
+        st.session_state.speed_click_comparison = {
+            "username": username, "track": selected["track"], "artist": selected["artist"], "rows": rows,
+        }
+        st.session_state.speed_recommendations = username, updated, None
+        st.rerun()
 
 
 def speed_dashboard(base, get_json):
     if st.session_state.get("speed_api") != base:
-        for key in ("speed_trending", "speed_listener", "speed_recommendations"):
+        for key in ("speed_trending", "speed_listener", "speed_recommendations", "speed_click_comparison"):
             st.session_state.pop(key, None)
         st.session_state.speed_api = base
     with st.container(key="speed_sections"):

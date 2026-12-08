@@ -416,11 +416,10 @@ def listening_patterns(base, manifest, *, daily):
     st.caption("Tất cả giờ và ngày đều theo UTC. Tỷ trọng là trung bình tỷ lệ lượt nghe của từng người.")
     if daily:
         hours, days, grid = (frames[t] for t in tables)
-        left, right = st.columns([3, 2])
-        with left.container(key="gold_chart_hours", border=True):
+        with st.container(key="gold_chart_hours", border=True):
             st.subheader("Giờ nghe trong ngày")
             gold_bars(hours, "Giờ UTC", list(range(24)))
-        with right.container(key="gold_chart_weekdays", border=True):
+        with st.container(key="gold_chart_weekdays", border=True):
             st.subheader("Ngày nghe trong tuần")
             gold_bars(days, "Thứ", WEEKDAYS)
         empty_days = days.loc[days["Lượt nghe"] == 0, "Thứ"].tolist()
