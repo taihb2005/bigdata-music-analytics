@@ -32,6 +32,7 @@ from stream.common.metadata_common import (
 from stream.common.rate_limit import LocalRateLimiter, SharedRateLimiter
 from stream.metadata.metadata_worker import resolve_request
 from stream.processing.pipeline import PipelineConfig, process_events
+from stream.storage.redis_reader import read_user_analytics
 from stream.processing.realtime_store import (
     analytics_values,
     read_global_top,
@@ -424,6 +425,9 @@ class HBaseStoreTests(unittest.TestCase):
         self.assertEqual({column.decode().split(":")[1] for column in facts[event_row_key(new).encode()]},
                          set(FACT_LISTEN_FIELDS))
         self.assertEqual([e["track"] for e in store.recent_events("alice", 10)], ["New", "Old"])
+        # played_at trả ISO UTC, cùng định dạng với danh sách recent của Redis.
+        self.assertEqual(store.recent_events("alice", 10)[0]["played_at"],
+                         datetime.fromtimestamp(NOW - 10, tz=timezone.utc).isoformat())
 
 
 class RealtimeStoreTests(unittest.TestCase):
@@ -472,6 +476,22 @@ class PipelineTests(unittest.TestCase):
 
     def run_events(self, events, cfg=None):
         return run_pipeline(events, self.store, self.redis, self.producer, cfg)
+
+    def test_recent_and_last_follow_played_time_when_events_arrive_newest_first(self) -> None:
+        # Producer của batch gửi lượt nghe của user theo thứ tự mới nhất trước (như Last.fm trả về).
+        events = [make_event(track=f"T{i}", uts=NOW - i * 60) for i in range(5)]
+        self.run_events(events)
+        self.run_events([make_event(track="Late", uts=NOW - 150)])   # đến muộn, nằm giữa T2 và T3
+        analytics = read_user_analytics(self.redis, "alice", top=10, recent=10)
+        self.assertEqual([item["track"] for item in analytics["recent"]], ["T0", "T1", "T2", "Late", "T3", "T4"])
+        self.assertEqual(analytics["summary"]["last_track"], "T0")
+        self.assertEqual(analytics["scope"]["until"], datetime.fromtimestamp(NOW, tz=timezone.utc).isoformat())
+
+    def test_recent_keeps_newest_when_full(self) -> None:
+        self.run_events([make_event(track=f"T{i}", uts=NOW - i * 60) for i in range(5)],
+                        PipelineConfig(recent_limit=3))
+        self.assertEqual([item["track"] for item in read_user_analytics(self.redis, "alice", recent=3)["recent"]],
+                         ["T0", "T1", "T2"])
 
     def test_duplicates_across_batches_are_counted_once(self) -> None:
         event = make_event(loved="1")

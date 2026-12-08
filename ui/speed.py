@@ -203,6 +203,8 @@ def recommendations(base, get_json):
     comparison = st.session_state.get("speed_click_comparison")
     if comparison and comparison["username"] == username:
         st.success(f"Đã ghi nhận bấm nghe: {comparison['track']} · {comparison['artist']}")
+        if comparison.get("skipped"):
+            st.caption(f"{comparison['skipped']} bài đứng trên bị tính là bỏ qua và bị giảm nhẹ điểm.")
         show_table(
             comparison["rows"],
             {"stage": "Thời điểm", "rank": "Thứ hạng", "score": "Điểm cuối"},
@@ -210,9 +212,18 @@ def recommendations(base, get_json):
         )
         st.caption("Danh sách bên dưới đã được tải lại từ API sau khi bấm nghe.")
     items = [dict(item, rank=rank) for rank, item in enumerate(data["items"], start=1)]
+    columns = {"rank": "Hạng", "track": "Bài hát", "artist": "Nghệ sĩ", "album": "Album", "score": "Điểm cuối"}
+    if any(item.get("penalty") or item.get("skip_penalty") for item in items):
+        for item in items:
+            item["penalty_label"] = " · ".join(
+                f"{label} -{value:.0%}"
+                for label, value in (("đã nghe", item.get("penalty")), ("bỏ qua", item.get("skip_penalty")))
+                if value
+            )
+        columns["penalty_label"] = "Bị phạt"
     show_table(
         items,
-        {"rank": "Hạng", "track": "Bài hát", "artist": "Nghệ sĩ", "album": "Album", "score": "Điểm cuối"},
+        columns,
         "Chưa có bài hát để gợi ý.",
     )
     if not items:
@@ -230,12 +241,12 @@ def recommendations(base, get_json):
         path = f"users/{quote(username, safe='')}/recommendations"
         request = Request(
             f"{base.rstrip('/')}/{path}/click",
-            data=json.dumps({"track_id": selected_id}).encode("utf-8"),
+            data=json.dumps({"track_id": selected_id, "shown": [item["track_id"] for item in items]}).encode("utf-8"),
             headers={"Content-Type": "application/json"}, method="POST",
         )
         try:
             with urlopen(request, timeout=4) as response:
-                json.load(response)
+                clicked = json.load(response)
         except (HTTPError, URLError, TimeoutError, ValueError) as exc:
             st.error(f"Chưa ghi nhận được lần bấm nghe: {exc}")
             return
@@ -254,6 +265,7 @@ def recommendations(base, get_json):
         ]
         st.session_state.speed_click_comparison = {
             "username": username, "track": selected["track"], "artist": selected["artist"], "rows": rows,
+            "skipped": len(clicked.get("skipped", [])),
         }
         st.session_state.speed_recommendations = username, updated, None
         st.rerun()

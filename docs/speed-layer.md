@@ -23,12 +23,20 @@ Message của producer batch đã kèm metadata (thời lượng bài, tag), nê
 curl "localhost:8002/users/<username>/recommendations?k=10"     # tùy chọn: anchors=5, per_artist=2
 ```
 
-Speed gợi ý dựa vào **những bài user vừa nghe** (`stream/processing/recommend_store.py`). ALS/BPR do batch train trên toàn bộ lịch sử; phần của speed là thành phần thời gian thực:
+Speed gợi ý dựa vào **những bài user vừa nghe** (`stream/processing/recommend_store.py`). Phần chính là thành phần thời gian thực; điểm ALS/BPR (train trên toàn bộ lịch sử Silver) chỉ dùng để xếp hạng lại:
 
 - **Đồ thị "nghe cùng nhau"**, cập nhật ở mỗi micro-batch: hai bài cùng một user nghe cách nhau ≤ 30 phút (theo lúc nghe, nên event lệch thứ tự vẫn ghép đúng) được cộng một điểm. Mỗi bài giữ tối đa 50 láng giềng, mọi khóa có TTL 30 ngày.
-- **Điểm** = 1.0·nghe-cùng + 0.3·cùng-nghệ-sĩ + 0.1·thịnh-hành-24h (+ 1.0·điểm BPR/ALS khi batch xuất item factors), mỗi nguồn chuẩn hóa về [0, 1]; bài nghe gần nhất nặng ký nhất (bài trước đó ×0.5, rồi ×0.25...).
+- **Điểm** = 1.0·nghe-cùng + 0.3·cùng-nghệ-sĩ + 0.1·thịnh-hành-24h (xếp hạng lại bằng điểm BPR/ALS, `rerank_weight` 0.3), mỗi nguồn chuẩn hóa về [0, 1]; bài nghe gần nhất nặng ký nhất (bài trước đó ×0.5, rồi ×0.25...).
 - Bỏ bài user vừa nghe, tối đa 2 bài mỗi nghệ sĩ, mỗi gợi ý kèm lý do (`reason`). User chưa có lịch sử thì trả bài đang thịnh hành.
-- Khóa bài hát là `track_id` chung (`common/ids.py`), khớp với batch, để ghép điểm BPR/ALS sau này.
+- Khóa bài hát là `track_id` chung (`common/ids.py`), khớp với batch, để ghép điểm BPR/ALS.
+
+Điểm ALS/BPR do speed **tự train** hằng ngày từ Silver của batch (chỉ đọc), không chờ DAG của batch:
+
+```bash
+python -m stream.tools.train_model_scores      # đặt lịch hằng ngày; điểm có TTL 7 ngày
+```
+
+Chi tiết: `docs/recommendation-current.md` mục 1.1.
 
 Dữ liệu đã xử lý trước khi có phần gợi ý thì nạp bù (khử trùng theo `event_id`, chạy lại không đếm dôi):
 
@@ -85,11 +93,11 @@ docker compose --profile replay run --rm replay python stream/producer/replay_sc
 Spark **chỉ đọc Kafka** (`events.bronze.lastfm`, `events.demo.lastfm`) rồi gọi `stream/processing/pipeline.py::process_events` cho từng partition. Message batch không có trường `user`, nên Spark lấy username từ `user_profile.name`. Không có watermark hay cửa sổ stateful của Spark. Thay vào đó:
 
 - **Metadata có sẵn:** với message batch (`schema_version` = `"1.0"`), thời lượng bài và tag lấy thẳng từ message (`track_metadata`, `artist_metadata`), không gửi `metadata.request`.
-- **Khử trùng** `event_id` (do producer tính) bằng Lua trên Redis (khóa có TTL `--dedupe-days`, mặc định 7 ngày); chạy lại micro-batch hay replay hai lần không đếm dôi.
+- **Khử trùng** `event_id` (do producer tính) bằng Lua trên Redis (khóa có TTL `--dedupe-days`, mặc định 7 ngày); chạy lại micro-batch hay replay hai lần không đếm dôi. Phần gợi ý dùng chung khóa này (chỉ cập nhật khi event mới); `rec:seen:<event_id>` chỉ dùng khi nạp bù bằng `backfill_recs` / `evaluate_recs`.
 - **Mọi khóa Redis đều có TTL** (thống kê toàn thời gian của user: `--user-ttl-days` 90, gia hạn mỗi lần nghe) và Redis chạy `noeviction`: đầy bộ nhớ thì báo lỗi ghi chứ không lặng lẽ xóa khóa khử trùng.
 - Khóa user **không phân biệt hoa thường** (`Alice` = `alice`), khớp `fact_listen.user_id`.
 - Khi khởi động, Spark so checkpoint với offset Kafka; nếu checkpoint đi trước (topic bị tạo lại) thì dừng và báo lỗi, thay vì bỏ qua message mới.
-- **Thống kê theo user** (tổng, theo ngày, top bài/nghệ sĩ/album, 50 lượt gần nhất). Thành viên của top bài và album có dạng `nghệ sĩ - tên`, nên hai bài cùng tên của hai nghệ sĩ không bị gộp.
+- **Thống kê theo user** (tổng và top bài/nghệ sĩ/album cộng dồn, summary theo ngày, 50 lượt gần nhất). Theo ngày chỉ giữ summary (lượt nghe, yêu thích, thời lượng) để ghi snapshot HBase; không giữ top theo ngày. Thành viên của top bài và album có dạng `nghệ sĩ - tên`, nên hai bài cùng tên của hai nghệ sĩ không bị gộp.
 - **Top-K toàn cục** theo cửa sổ 5 phút và 1 giờ, tính theo **thời gian nghe** (không phải thời gian xử lý).
 - **HBase** (tầng serving): `music_scrobble_events` (event thô), `fact_listen` (dòng phẳng khớp bảng trường nhóm đã chốt: `docs/fields.csv`), snapshot theo user/ngày (ghi một lần mỗi user mỗi partition, không ghi cho từng event) và các bảng metadata.
 - Event đến muộn (> `--late-after-seconds`, mặc định 1800) được ghi thêm vào `music_late_events`. Với message batch, độ trễ tính từ `trigger_time` (lúc cửa sổ producer đóng), vì producer lấy trọn giờ trước nên tính từ lúc nghe thì event nào cũng trễ tới 1 giờ.

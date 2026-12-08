@@ -200,7 +200,7 @@ class StreamAnalyticsTests(unittest.TestCase):
         self.assertEqual(values["day"], "2024-01-01")
         self.assertEqual(values["duration_ms"], "123000")
         self.assertEqual(values["loved"], "1")
-        self.assertEqual(len(redis_keys("alice", "event-1", values["day"])), 10)
+        self.assertEqual(len(redis_keys("alice", "event-1", values["day"])), 7)
 
     def test_analytics_values_accepts_enriched_duration(self) -> None:
         event = {

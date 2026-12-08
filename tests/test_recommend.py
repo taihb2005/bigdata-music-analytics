@@ -10,6 +10,8 @@ from stream.processing.recommend_store import (
     CO_WINDOW_SECONDS,
     co_key,
     item_ids,
+    penalty_key,
+    primary_artist,
     recommend,
     update_recommendation_state,
 )
@@ -104,6 +106,20 @@ class RecommendTests(unittest.TestCase):
         items = recommend(r, "carol", k=10, per_artist=2)["items"]
         self.assertTrue(items)
         self.assertEqual(sum(item["artist"] == "Solo" for item in items), 2)
+
+    def test_per_artist_cap_counts_collaborations_as_primary_artist(self) -> None:
+        r = FakeRedis()
+        for index, artist in enumerate(["Solo", "Solo, Guest", "Solo & Friend", "Solo feat. X"]):
+            listen(r, "fan", f"S{index}", artist=artist, uts=T0 + index * 60)
+        listen(r, "carol", "Other", artist="Else", uts=T0 + 7_200)
+        items = recommend(r, "carol", k=10, per_artist=2)["items"]
+        self.assertEqual(sum(primary_artist(item["artist"]) == "solo" for item in items), 2)
+
+    def test_primary_artist(self) -> None:
+        self.assertEqual(primary_artist("Madvillain, Madlib, MF DOOM"), "madvillain")
+        self.assertEqual(primary_artist("Kanye West feat. Jay-Z"), "kanye west")
+        self.assertEqual(primary_artist("Daft Punk"), "daft punk")
+        self.assertEqual(primary_artist("Ft. Wayne"), "ft. wayne")
 
     def test_model_scores_are_blended(self) -> None:
         listen(self.r, "carol", "A", uts=T0 + 90_000)
@@ -260,22 +276,114 @@ class PenaltyTests(unittest.TestCase):
         with self.assertRaises(ApiError) as ctx:
             reader.post("/users/carol/recommendations/click", {"track_id": "B"})
         self.assertEqual(ctx.exception.status, 400)
+        # Đúng dạng t:<hash> nhưng không có bài này: không ghi phạt rác.
+        with self.assertRaises(ApiError) as ctx:
+            reader.post("/users/carol/recommendations/click", {"track_id": "t:khongco"})
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertNotIn("t:khongco", self.r.zsets.get(penalty_key("carol"), {}))
+
+    def test_tracks_above_clicked_one_count_as_skipped(self) -> None:
+        from stream.api.server import AnalyticsReader
+        from stream.processing.recommend_store import SKIP_DECAY
+
+        reader = AnalyticsReader(self.r, clock=lambda: self.now)
+        self.assertEqual(self.tracks()[:2], ["B", "C"])
+        result = reader.post("/users/carol/recommendations/click", {"track_id": tid("C"), "shown": [tid("B"), tid("C")]})
+        self.assertEqual(result["skipped"], [tid("B")])
+        items = {item["track"]: item for item in recommend(self.r, "carol", k=5, now=self.now)["items"]}
+        self.assertAlmostEqual(items["B"]["skip_penalty"], round(1 - SKIP_DECAY, 4))
+        self.assertNotIn("penalty", items["B"])
+        self.assertAlmostEqual(items["C"]["penalty"], 0.8)
+        self.assertNotIn("skip_penalty", items["C"])
+
+    def test_repeated_skips_stop_at_floor(self) -> None:
+        from stream.processing.recommend_store import SKIP_FLOOR, record_skips
+
+        for _ in range(20):
+            record_skips(self.r, "carol", [tid("B")])
+        item = next(item for item in recommend(self.r, "carol", k=5, now=self.now)["items"] if item["track"] == "B")
+        self.assertAlmostEqual(item["skip_penalty"], round(1 - SKIP_FLOOR, 4))
+        self.assertNotIn("skip_penalty", recommend(self.r, "carol", k=5, now=self.now,
+                                                    apply_penalties=False)["items"][0])
+
+    def test_click_without_shown_uses_served_order(self) -> None:
+        from stream.api.server import AnalyticsReader
+        from stream.processing.recommend_store import skip_key
+
+        reader = AnalyticsReader(self.r, clock=lambda: self.now)
+        served = [item["track_id"] for item in reader.route("/users/carol/recommendations", {"k": ["3"]})["items"]]
+        result = reader.post("/users/carol/recommendations/click", {"track_id": served[1]})
+        self.assertEqual(result["skipped"], served[:1])
+        self.assertEqual(set(self.r.zsets.get(skip_key("carol"), {})), {served[0]})
+
+    def test_listening_to_served_track_skips_tracks_above(self) -> None:
+        from stream.api.server import AnalyticsReader
+        from stream.processing.recommend_store import skip_key
+
+        reader = AnalyticsReader(self.r, clock=lambda: self.now)
+        served = [item["track"] for item in reader.route("/users/carol/recommendations", {"k": ["3"]})["items"]]
+        self.assertEqual(served[:2], ["B", "C"])
+        listen(self.r, "carol", "C", uts=self.now + 120)       # nghe bài hạng 2 -> bài hạng 1 bị bỏ qua
+        self.assertEqual(set(self.r.zsets.get(penalty_key("carol"), {})), {tid("C")})
+        self.assertEqual(set(self.r.zsets.get(skip_key("carol"), {})), {tid("B")})
+
+    def test_click_with_unrelated_or_bad_shown(self) -> None:
+        from stream.api.server import AnalyticsReader, ApiError
+        from stream.processing.recommend_store import skip_key
+
+        reader = AnalyticsReader(self.r, clock=lambda: self.now)
+        result = reader.post("/users/carol/recommendations/click", {"track_id": tid("C"), "shown": [tid("B")]})
+        self.assertEqual(result["skipped"], [])                 # bài bấm không nằm trong danh sách đang hiện
+        self.assertEqual(self.r.zsets.get(skip_key("carol"), {}), {})
+        with self.assertRaises(ApiError) as ctx:
+            reader.post("/users/carol/recommendations/click", {"track_id": tid("C"), "shown": "B"})
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_bad_rerank_is_client_error(self) -> None:
+        from stream.api.server import AnalyticsReader, ApiError
+
+        with self.assertRaises(ApiError) as ctx:
+            AnalyticsReader(self.r).route("/users/carol/recommendations", {"rerank": ["xyz"]})
+        self.assertEqual(ctx.exception.status, 400)
 
 
 class PopularityCacheTests(unittest.TestCase):
-    def test_cached_until_expiry_or_new_hour(self) -> None:
-        from stream.processing.recommend_store import POP_CACHE_SECONDS, _popular
+    """Bảng thịnh hành 24h tính sẵn (Spark/nạp bù), API chỉ đọc nên không bị chậm khi máy tải nặng."""
+
+    def test_api_reads_precomputed_table(self) -> None:
+        from stream.processing.recommend_store import _popular, refresh_popular
 
         r = FakeRedis()
         listen(r, "u1", "Old", uts=T0)
-        self.assertEqual(_popular(r)[0][0], tid("Old"))
-        for user in ("u2", "u3"):                       # cùng giờ: chưa hết hạn cache nên chưa thấy
-            listen(r, user, "New", uts=T0 + 60)
-        self.assertEqual(_popular(r)[0][0], tid("Old"))
-        r.sleep(POP_CACHE_SECONDS + 1)                  # hết hạn -> tính lại
+        self.assertEqual(_popular(r)[0][0], tid("Old"))  # chưa có bảng: tự tính một lần
+        for user in ("u2", "u3"):
+            listen(r, user, "New", uts=T0 + 3600)
+        self.assertEqual(_popular(r)[0][0], tid("Old"))  # API không tự tính lại, kể cả sang giờ mới
+        self.assertTrue(refresh_popular(r, min_interval=0))
         self.assertEqual(_popular(r)[0][0], tid("New"))
-        listen(r, "u4", "Next", uts=T0 + 3600)          # sang giờ mới -> tính lại ngay
-        self.assertIn(tid("Next"), [member for member, _ in _popular(r)])
+
+    def test_refresh_is_throttled(self) -> None:
+        from stream.processing.recommend_store import POP_CACHE_SECONDS, _popular, refresh_popular
+
+        r = FakeRedis()
+        self.assertFalse(refresh_popular(r))             # chưa có lượt nghe nào
+        listen(r, "u1", "Old", uts=T0)
+        self.assertTrue(refresh_popular(r))
+        for user in ("u2", "u3"):
+            listen(r, user, "New", uts=T0 + 60)
+        self.assertFalse(refresh_popular(r))             # vừa tính xong: chờ POP_CACHE_SECONDS
+        r.sleep(POP_CACHE_SECONDS + 1)
+        self.assertTrue(refresh_popular(r))
+        self.assertEqual(_popular(r)[0][0], tid("New"))
+
+    def test_pipeline_refreshes_after_micro_batch(self) -> None:
+        from stream.processing.recommend_store import POP_CACHE_KEY
+
+        r = FakeRedis()
+        store = HBaseStore(connection=FakeConnection())
+        args = (store, r, r.register_script(UPDATE_LUA), FakeProducer, PipelineConfig())
+        process_events([bronze_event(user="alice", track="A", uts=T0)], *args)
+        self.assertEqual(r.zrevrange(POP_CACHE_KEY, 0, -1), [tid("A")])
 
 
 class PipelineIntegrationTests(unittest.TestCase):
@@ -289,6 +397,9 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertEqual(first["rec_updates"], 2)
         self.assertNotIn("rec_updates", again)
         self.assertEqual(r.zscore(co_key(tid("A")), tid("B")), 1)
+        # UPDATE_LUA đã khử trùng: pipeline không ghi thêm rec:seen, cũng không ghi top theo ngày.
+        self.assertEqual(list(r.scan_iter("*:rec:seen:*")), [])
+        self.assertEqual(sorted({key.rsplit(":", 1)[1] for key in r.scan_iter("*:day:*")}), ["summary"])
 
     def test_api_route(self) -> None:
         from stream.api.server import AnalyticsReader

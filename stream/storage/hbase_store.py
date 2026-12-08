@@ -72,6 +72,14 @@ def _salt(username: str) -> str:
     return hashlib.sha256(username.casefold().encode("utf-8")).hexdigest()[:2]
 
 
+def _iso_played_at(value: str) -> str:
+    """event:played_at lưu Unix giây (uts của Last.fm): trả ISO 8601 UTC, cùng định dạng với Redis `recent`."""
+    try:
+        return datetime.fromtimestamp(int(value), timezone.utc).isoformat()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return value
+
+
 def _user_prefix(username: str) -> str:
     """Tiền tố row key theo user: salt#user#, user không phân biệt hoa thường (khớp fact_listen.user_id)."""
     key = user_key(username)
@@ -225,7 +233,7 @@ class HBaseStore:
             decoded = {column.decode("utf-8"): value.decode("utf-8") for column, value in row.items()}
             events.append({
                 "event_id": decoded.get("event:event_id", ""),
-                "played_at": decoded.get("event:played_at", ""),
+                "played_at": _iso_played_at(decoded.get("event:played_at", "")),
                 "track": decoded.get("event:track_name", ""),
                 "artist": decoded.get("event:artist_name", ""),
                 "album": decoded.get("event:album_name", ""),

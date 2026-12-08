@@ -29,7 +29,7 @@ from stream.processing.realtime_store import (
     update_args,
     update_global_windows,
 )
-from stream.processing.recommend_store import update_recommendation_state
+from stream.processing.recommend_store import refresh_popular, update_recommendation_state
 
 
 @dataclass
@@ -166,7 +166,8 @@ def process_events(
                 touched[(values["username"], values["day"])] = keys
                 if cfg.global_windows:
                     update_global_windows(redis_client, values)
-                if cfg.recommendations and update_recommendation_state(redis_client, values):
+                # UPDATE_LUA đã khử trùng event này (updated = event mới), không cần thêm rec:seen.
+                if cfg.recommendations and update_recommendation_state(redis_client, values, dedupe=False):
                     stats["rec_updates"] += 1
                 if track_request is not None and track_is_pending:
                     pending_key = duration_pending_key(track_request["request_id"])
@@ -202,6 +203,9 @@ def process_events(
                     producer.send(cfg.metadata_request_topic, key=request["request_id"], value=request)
                     stats["metadata_requests"] += 1
 
+        # Bảng thịnh hành 24h tính ở đây (không trong request API) để API không bị chậm khi máy tải nặng.
+        if stats["rec_updates"]:
+            refresh_popular(redis_client)
         for (username, day), keys in touched.items():
             store.put_user_metrics_realtime(
                 username, day, redis_client.hgetall(keys[1]), redis_client.hgetall(keys[6])

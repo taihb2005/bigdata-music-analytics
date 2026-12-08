@@ -21,7 +21,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from stream.common.bronze_event import adapt_event  # noqa: E402
 from stream.processing.realtime_store import analytics_values  # noqa: E402
-from stream.processing.recommend_store import update_recommendation_state  # noqa: E402
+from stream.processing.recommend_store import refresh_popular, update_recommendation_state  # noqa: E402
 from stream.producer.replay_scrobbles import iter_events  # noqa: E402
 from stream.storage.redis_utils import redis_password  # noqa: E402
 
@@ -44,6 +44,7 @@ def backfill(client, paths: list[Path], progress_every: int = 20000) -> dict[str
             if progress_every and stats["events"] % progress_every == 0:
                 rate = stats["events"] / max(time.monotonic() - started, 1e-9)
                 print(f"  {stats['events']} event ({rate:.0f}/giây), cập nhật {stats['updated']}", flush=True)
+    refresh_popular(client, min_interval=0)
     return stats
 
 

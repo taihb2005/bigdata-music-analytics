@@ -42,4 +42,4 @@ with st.container(key="dashboard_content"):
     if page == "overview":
         gold["gold_dashboard"](os.getenv("MUSIC_API_URL", "http://localhost:8001"))
     else:
-        speed_dashboard(os.getenv("SPEED_API_URL", "http://localhost:8002"), gold["get_json"])
+        speed_dashboard(os.getenv("SPEED_API_URL", "http://127.0.0.1:8002"), gold["get_json"])

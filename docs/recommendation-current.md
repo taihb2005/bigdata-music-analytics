@@ -1,7 +1,12 @@
 # Luồng Recommendation hiện tại
 
-Hệ thống gợi ý là hybrid: **batch** train ALS/BPR trên toàn bộ lịch sử mỗi ngày; **speed** cập nhật đồ thị
+Hệ thống gợi ý là hybrid: ALS/BPR train trên toàn bộ lịch sử (Silver) mỗi ngày; **speed** cập nhật đồ thị
 "nghe cùng nhau" theo từng lượt nghe. API trộn hai nguồn, rồi giảm điểm các bài gợi ý user vừa bấm nghe.
+
+**Ai train điểm ALS/BPR cho speed:** speed tự train (`python -m stream.tools.train_model_scores`, mục 1.1) để
+không phụ thuộc lịch của batch. Batch vẫn giữ gợi ý dài hạn của riêng mình trong Gold (`gold/user_recommendations*`,
+API `/batch/gold/recommendations`). Speed chỉ **đọc** Silver của batch, không ghi gì lên MinIO. DAG
+`music_speed_models_daily` (mục 1) làm cùng việc và ghi cùng khóa Redis, chạy hay không cũng được.
 
 ```text
 BATCH (mỗi ngày 02:00 UTC)                     SPEED (mỗi micro-batch)
@@ -43,6 +48,20 @@ DAG Airflow `music_speed_models_daily` chạy hằng ngày lúc 02:00 UTC trên 
 
 Kết quả lần chạy thật gần nhất (Silver của nhóm): 742k lượt nghe, 828 user × 355k bài, ALS 20 vòng + BPR 100
 vòng, 41.400 dòng mỗi model, điền 2.693 metadata, tổng 63 giây.
+
+### 1.1. Speed tự train (cách đang dùng)
+
+`stream/tools/train_model_scores.py` làm bước 1–3, 5, 6 ở trên bằng đúng code của batch, bỏ bước 4 (không upload
+Gold). Redis mặc định là `SPEED_REDIS_URL`, nếu không có thì `redis://<REDIS_SPEED_BIND_IP>:<REDIS_SPEED_HOST_PORT>/0`.
+
+```powershell
+python -m stream.tools.train_model_scores                 # cả ALS và BPR
+python -m stream.tools.train_model_scores --models bpr     # chỉ BPR
+```
+
+Chạy hằng ngày bằng lịch của máy chạy speed (Task Scheduler / cron). Điểm có TTL 7 ngày, nên lỡ vài ngày vẫn còn
+điểm cũ. Lần chạy 08/12/2026: 1,15 triệu lượt, 831 user × 510k bài, tải Silver qua Tailscale ~200 s, ALS 34 s,
+BPR 28 s, 41.550 dòng mỗi model.
 
 Train thủ công từ Delta local:
 
@@ -106,10 +125,12 @@ Mọi tham số train đều đặt được riêng cho từng model bằng `REC
 | `analytics:v2:rec:co:<track>` | ZSET | bài hay được nghe cùng (cách ≤ 30 phút) → số lần | 30 ngày |
 | `analytics:v2:rec:artist:<artist>` | ZSET | bài của nghệ sĩ → lượt nghe | 30 ngày |
 | `analytics:v2:rec:pop:<giờ>` | ZSET | lượt nghe theo giờ (cho "trending 24 giờ") | 3 ngày |
+| `analytics:v2:rec:pop:24h` | ZSET | tổng 24 bucket giờ, Spark tính sẵn sau micro-batch (tối đa 1 lần/60 s) | 3 ngày |
 | `analytics:v2:rec:track:<track>` | HASH | tên bài, nghệ sĩ, album, artist_id | 30 ngày |
-| `analytics:v2:rec:model:{als,bpr}:user:<u>` | ZSET | Top-50 của model → điểm (batch nạp) | 7 ngày |
-| `analytics:v2:rec:user:<u>:served` | ZSET | bài API vừa gợi ý → lúc gợi ý | 6 giờ |
+| `analytics:v2:rec:model:{als,bpr}:user:<u>` | ZSET | Top-50 của model → điểm (`train_model_scores`) | 7 ngày |
+| `analytics:v2:rec:user:<u>:served` | ZSET | bài API vừa gợi ý → lúc gợi ý + hạng × 0,001 | 6 giờ |
 | `analytics:v2:rec:user:<u>:penalty` | ZSET | bài gợi ý user đã bấm nghe → lúc bấm | 7 ngày |
+| `analytics:v2:rec:user:<u>:skip` | ZSET | bài gợi ý bị bỏ qua → số lần | 3 ngày từ lần bỏ qua cuối |
 
 ## 4. Ứng viên realtime
 
@@ -120,6 +141,10 @@ Với 5 bài user nghe gần nhất (bài mới nhất trọng số 1, bài trư
 | Nghe cùng nhau (co-visitation, cùng user, cách ≤ 30 phút) | 1.0 | `co_listen` |
 | Bài khác của cùng nghệ sĩ | 0.3 | `same_artist` |
 | Thịnh hành 24 giờ qua | 0.1 | `trending` |
+
+Bảng thịnh hành 24 giờ (`rec:pop:24h`) do Spark tính sau micro-batch có lượt nghe mới (`refresh_popular`), API
+chỉ đọc. Trước đây API tự cộng 24 bucket khi cache hết hạn: 0,6 s lúc máy rảnh, 4–6 s khi máy quá tải, vượt
+timeout 4 s của UI.
 
 Mỗi nguồn chuẩn hóa về `0..1` trước khi cộng. Luôn bỏ 50 bài user vừa nghe. Lấy tối đa
 `max(5·k, 50)` ứng viên tốt nhất.
@@ -147,9 +172,10 @@ Mặc định cũ là `w = 0.7`: phần realtime đóng góp tối đa 0.3 trong
 nên thứ hạng do BPR quyết định (gần như mọi bài mang nhãn `bpr_rerank`) và chất lượng đoán bài nghe tiếp giảm
 mạnh (mục 8).
 
-## 6. Phạt bài gợi ý đã bấm nghe
+## 6. Phạt bài gợi ý: đã bấm nghe và bị bỏ qua
 
-Mục tiêu: user đã nghe một bài từ danh sách gợi ý thì lần sau nhường chỗ cho bài khác, thay vì cứ gợi ý lại.
+Mục tiêu: user đã nghe một bài từ danh sách gợi ý thì lần sau nhường chỗ cho bài khác, thay vì cứ gợi ý lại;
+bài user thấy mà lướt qua thì giảm nhẹ (mục 6.1).
 
 **Nhận biết "bấm nghe gợi ý"**, có hai đường, cùng ghi vào `rec:user:<u>:penalty`:
 
@@ -161,7 +187,7 @@ Mục tiêu: user đã nghe một bài từ danh sách gợi ý thì lần sau n
 
    ```text
    POST /users/<username>/recommendations/click
-   {"track_id": "t:abacf142c3606612"}
+   {"track_id": "t:abacf142c3606612", "shown": ["t:…", "t:…", "t:abacf142c3606612", "…"]}
    ```
 
 **Cách phạt:** điểm cuối của bài bị nhân với
@@ -178,6 +204,18 @@ tính lại từ đầu. Bài bị phạt có thêm trường `penalty` (phần 
 Lưu ý: bài nằm trong 50 bài user nghe gần nhất vẫn bị **loại hẳn** như trước. Phạt có tác dụng (1) ngay sau
 khi bấm, trước khi scrobble về, và (2) sau khi bài đã ra khỏi 50 bài gần nhất mà model vẫn còn gợi ý nó.
 
+### 6.1. Phạt bài bị bỏ qua
+
+User bấm nghe bài hạng 4 nghĩa là đã thấy 3 bài đứng trên mà không chọn: 3 bài đó bị tính **bỏ qua** một lần
+(`rec:user:<u>:skip`). Danh sách đứng trên lấy từ `shown` (UI gửi danh sách đang hiển thị khi bấm) hoặc, nếu
+không có, từ thứ hạng đã ghi trong `served` (cả khi lượt nghe về qua scrobble). Bài được bấm không có trong
+`shown` thì không tính bỏ qua bài nào. Chỉ tính bài đứng TRÊN: bài đứng dưới có thể user chưa kịp xem.
+
+Điểm nhân `0.85^(số lần bỏ qua)`, không thấp hơn `0.4`: bỏ qua 1 lần còn 85%, 3 lần 61%, từ 6 lần trở đi 40%.
+Nhẹ hơn phạt bấm nghe vì bỏ qua không chắc là không thích. Đếm tự xóa sau 3 ngày không bị bỏ qua thêm. Bài
+có thêm trường `skip_penalty` (ví dụ `0.15`); `POST .../click` trả `skipped` (các bài bị tính bỏ qua).
+Hằng số: `SKIP_DECAY`, `SKIP_FLOOR`, `SKIP_TTL`. `apply_penalties=False` tắt cả hai loại phạt.
+
 ## 7. API
 
 ```text
@@ -187,7 +225,7 @@ GET /users/<username>/recommendations?k=10
     &anchors=5&per_artist=2
     &record=0                (không ghi danh sách đã gợi ý)
 
-POST /users/<username>/recommendations/click   {"track_id": "t:..."}
+POST /users/<username>/recommendations/click   {"track_id": "t:...", "shown": ["t:...", ...]}   (shown: tùy chọn)
 ```
 
 Ví dụ kết quả:
@@ -319,9 +357,10 @@ python -m stream.tools.evaluate_recs --file data/replay/bronze_team.jsonl --mode
 # Toàn bộ stack
 docker compose --profile all up -d --build
 
-# Train ngay, không chờ 02:00
+# Train điểm ALS/BPR cho speed ngay
+python -m stream.tools.train_model_scores
+# (hoặc qua DAG của batch)
 docker compose exec airflow-scheduler airflow dags trigger music_speed_models_daily
-docker compose logs -f airflow-spark-worker
 
 # Gọi API
 curl "http://localhost:8002/users/<user>/recommendations?k=10"
@@ -336,5 +375,8 @@ Test: `python -m pytest tests -q` (gợi ý: `tests/test_recommend.py`, train: `
 
 ## 10. Còn lại
 
-- Phạt hiện tính theo từng bài; chưa phạt "bỏ qua" (gợi ý mà user không nghe) và chưa phạt cả nghệ sĩ.
+- Phạt tính theo từng bài, chưa phạt cả nghệ sĩ. "Bỏ qua" chỉ tính khi user bấm một bài khác trong danh sách;
+  user đóng danh sách mà không bấm gì thì không tính.
+- Trên Windows gọi API bằng `127.0.0.1` thay vì `localhost`: `localhost` thử IPv6 `::1` trước, cổng API chỉ mở
+  IPv4 nên mỗi request mất thêm ~2 s.
 - Danh sách `served` chỉ ghi khi gọi qua API; client gọi thẳng `recommend()` trong Python không ghi.

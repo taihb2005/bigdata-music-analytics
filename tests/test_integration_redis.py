@@ -81,6 +81,16 @@ class RealRedisTests(unittest.TestCase):
 
         no_ttl = [key for key in REDIS.scan_iter("*") if REDIS.ttl(key) == -1]
         self.assertEqual(no_ttl, [])
+        # Theo ngày chỉ giữ summary (không ai đọc top theo ngày); Spark không ghi rec:seen (Lua đã khử trùng).
+        self.assertEqual(sorted({key.rsplit(":", 1)[1] for key in REDIS.scan_iter("*:day:*")}), ["summary"])
+        self.assertEqual(list(REDIS.scan_iter("*:rec:seen:*")), [])
+
+    def test_lua_orders_recent_and_last_by_played_time(self) -> None:
+        self.run_events([make_event(track=f"T{i}", uts=NOW - i * 60) for i in range(5)])   # mới nhất trước
+        self.run_events([make_event(track="Late", uts=NOW - 150)])
+        analytics = read_user_analytics(REDIS, "alice", top=10, recent=10)
+        self.assertEqual([item["track"] for item in analytics["recent"]], ["T0", "T1", "T2", "Late", "T3", "T4"])
+        self.assertEqual(analytics["summary"]["last_track"], "T0")
 
     def test_global_top_with_zunionstore(self) -> None:
         self.run_events([make_event(track="Hot", uts=NOW - 10), make_event(track="Hot", user="bob", uts=NOW - 400),

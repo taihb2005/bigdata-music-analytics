@@ -17,6 +17,7 @@ PREFIX = "analytics:v2"
 # Vì vậy đó là số liệu "gần đây" chứ không phải toàn thời gian (docs/architecture.md mục 4.2).
 USER_TTL_DAYS = 90
 
+# KEYS: 7 khóa theo thứ tự của redis_keys()
 # ARGV: 1 ttl khử trùng (giây, <=0 là không hết hạn)  2 loved  3 duration_ms  4 event_id
 #       5 played_at  6 tên bài  7 nghệ sĩ  8 album  9 updated_at  10 JSON recent  11 giới hạn recent
 #       12 thành viên ZSET của bài ("nghệ sĩ - bài")  13 thành viên ZSET của album  14 ttl khóa theo ngày (giây)
@@ -40,13 +41,19 @@ end
 local plays = redis.call('HINCRBY', KEYS[2], 'play_count', 1)
 redis.call('HINCRBY', KEYS[2], 'loved_count', ARGV[2])
 redis.call('HINCRBY', KEYS[2], 'listening_ms', ARGV[3])
-redis.call('HSET', KEYS[2],
-  'last_event_id', ARGV[4],
-  'last_played_at', ARGV[5],
-  'last_track', ARGV[6],
-  'last_artist', ARGV[7],
-  'last_album', ARGV[8],
-  'updated_at', ARGV[9])
+-- Lượt nghe cuối = lượt có lúc nghe MUỘN NHẤT, không phải lượt xử lý sau cùng: producer của batch gửi lượt
+-- nghe của user theo thứ tự mới nhất trước (như Last.fm trả về), replay/scrobble muộn cũng lệch thứ tự.
+-- played_at luôn là ISO 8601 UTC cùng định dạng, nên so chuỗi = so thời gian (summary cũ cũng so đúng).
+local last = redis.call('HGET', KEYS[2], 'last_played_at')
+if (not last) or last == '' or ARGV[5] >= last then
+  redis.call('HSET', KEYS[2],
+    'last_event_id', ARGV[4],
+    'last_played_at', ARGV[5],
+    'last_track', ARGV[6],
+    'last_artist', ARGV[7],
+    'last_album', ARGV[8],
+    'updated_at', ARGV[9])
+end
 -- Mốc bắt đầu của thống kê cộng dồn: lượt nghe SỚM NHẤT (theo lúc nghe) mà khóa user còn giữ. Lấy min chứ
 -- không lấy lượt đầu tiên được xử lý, vì event có thể đến lệch thứ tự (replay, scrobble muộn).
 -- Chỉ đặt lần đầu khi summary vừa được tạo (plays == 1): summary có từ trước khi có trường này thì để trống
@@ -58,17 +65,28 @@ end
 redis.call('ZINCRBY', KEYS[3], 1, ARGV[12])
 redis.call('ZINCRBY', KEYS[4], 1, ARGV[7])
 if ARGV[8] ~= '' then redis.call('ZINCRBY', KEYS[5], 1, ARGV[13]) end
-redis.call('LPUSH', KEYS[6], ARGV[10])
+-- Danh sách gần nhất sắp theo lúc nghe, mới nhất trước: chèn trước mục đầu tiên nghe sớm hơn (cùng lý do lệch
+-- thứ tự như trên). Lượt cũ hơn mọi mục của một danh sách đã đầy thì bị LTRIM bỏ, đúng ý "N lượt mới nhất".
+local pivot = nil
+for _, item in ipairs(redis.call('LRANGE', KEYS[6], 0, -1)) do
+  local at = string.match(item, '"played_at": *"([^"]*)"')
+  if at == nil or at < ARGV[5] then
+    pivot = item
+    break
+  end
+end
+if pivot then
+  redis.call('LINSERT', KEYS[6], 'BEFORE', pivot, ARGV[10])
+else
+  redis.call('RPUSH', KEYS[6], ARGV[10])
+end
 redis.call('LTRIM', KEYS[6], 0, tonumber(ARGV[11]) - 1)
 redis.call('HINCRBY', KEYS[7], 'play_count', 1)
 redis.call('HINCRBY', KEYS[7], 'loved_count', ARGV[2])
 redis.call('HINCRBY', KEYS[7], 'listening_ms', ARGV[3])
-redis.call('ZINCRBY', KEYS[8], 1, ARGV[12])
-redis.call('ZINCRBY', KEYS[9], 1, ARGV[7])
-if ARGV[8] ~= '' then redis.call('ZINCRBY', KEYS[10], 1, ARGV[13]) end
 local ttl = tonumber(ARGV[14])
 if ttl > 0 then
-  for i = 7, 10 do redis.call('EXPIRE', KEYS[i], ttl) end
+  redis.call('EXPIRE', KEYS[7], ttl)
 end
 local user_ttl = tonumber(ARGV[15])
 if user_ttl > 0 then
@@ -134,7 +152,8 @@ def analytics_values(
     try:
         played_at = datetime.fromtimestamp(int(uts), timezone.utc)
     except (TypeError, ValueError, OSError):
-        played_at = datetime.now(timezone.utc)
+        # Bỏ phần lẻ của giây: played_at luôn cùng định dạng ISO, UPDATE_LUA so chuỗi để sắp theo thời gian.
+        played_at = datetime.now(timezone.utc).replace(microsecond=0)
     # `or {}`: hàng Spark có thể mang khóa với giá trị None (trường có trong schema nhưng message không có).
     duration = (
         (event.get("track_metadata") or {}).get("duration") or "0"
@@ -165,9 +184,13 @@ def user_base(username: str) -> str:
 
 
 def redis_keys(username: str, event_id: str, day: str) -> list[str]:
-    """Toàn bộ Redis key cho một event nghe nhạc của người dùng."""
+    """Toàn bộ Redis key cho một event nghe nhạc của người dùng.
+
+    Theo ngày chỉ giữ summary (để ghi snapshot sang HBase `music_user_metrics_realtime`). Không giữ top
+    bài/nghệ sĩ/album theo ngày: không ai đọc, mà chiếm ~15% bộ nhớ redis-speed (phân tích theo ngày là
+    việc của batch).
+    """
     base = user_base(username)
-    daily = f"{base}:day:{day}"
     return [
         f"{PREFIX}:event:{event_id}",
         f"{base}:summary",
@@ -175,10 +198,7 @@ def redis_keys(username: str, event_id: str, day: str) -> list[str]:
         f"{base}:artists",
         f"{base}:albums",
         f"{base}:recent",
-        f"{daily}:summary",
-        f"{daily}:tracks",
-        f"{daily}:artists",
-        f"{daily}:albums",
+        f"{base}:day:{day}:summary",
     ]
 
 

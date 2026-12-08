@@ -134,7 +134,7 @@ python -m streamlit run ui/app.py
 
 ### API speed và gợi ý bài nghe tiếp (`http://localhost:8002`)
 
-Service `speed-api` (profile `stream`) đọc Redis của speed và HBase. Gợi ý dựa vào bài user vừa nghe (đồ thị "nghe cùng nhau" cập nhật mỗi micro-batch), rerank bằng điểm BPR/ALS do batch train lúc 02:00 UTC (DAG `music_speed_models_daily`).
+Service `speed-api` (profile `stream`) đọc Redis của speed và HBase. Gợi ý dựa vào bài user vừa nghe (đồ thị "nghe cùng nhau" cập nhật mỗi micro-batch), rerank bằng điểm BPR/ALS mà speed tự train hằng ngày từ Silver (`python -m stream.tools.train_model_scores`).
 
 ```powershell
 Invoke-RestMethod 'http://localhost:8002/users/<user>/analytics?top=10&recent=10'
@@ -142,8 +142,8 @@ Invoke-RestMethod 'http://localhost:8002/global/top?kind=tracks&window=1h&k=10'
 Invoke-RestMethod 'http://localhost:8002/users/<user>/recommendations?k=10'      # rerank=bpr|als|none, rerank_weight=0.3
 Invoke-RestMethod -Method Post -ContentType 'application/json' -Body '{"track_id": "t:..."}' `
   'http://localhost:8002/users/<user>/recommendations/click'
-# Train ngay, không chờ 02:00
-docker compose exec airflow-scheduler airflow dags trigger music_speed_models_daily
+# Train điểm ALS/BPR cho speed ngay
+python -m stream.tools.train_model_scores
 ```
 
 Chi tiết: `docs/speed-layer.md` (speed layer, replay, Kafka chung), `docs/recommendation-current.md` (công thức gợi ý, phạt, đánh giá).

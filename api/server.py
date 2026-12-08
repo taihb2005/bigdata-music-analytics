@@ -11,7 +11,7 @@ Các đường dẫn của speed layer (chạy bằng python -m stream.api.serve
   GET /users/<username>/recommendations?k=10         gợi ý bài nghe tiếp, dựa vào bài vừa nghe (Redis)
       &rerank=bpr|als|none&rerank_weight=0.3           trộn với model của batch (mặc định BPR, 0.3)
       &record=0                                         không ghi lại danh sách đã gợi ý (mặc định có ghi)
-  POST /users/<username>/recommendations/click       {"track_id": "t:..."}: user bấm nghe bài gợi ý -> phạt bài đó
+  POST /users/<username>/recommendations/click       {"track_id": "t:...", "shown": [...]}: phạt bài được bấm, bài đứng trên bị tính "bỏ qua"
   GET /global/top?kind=tracks|artists|albums&window=5m|15m|1h|6h|24h&k=10[&end=<epoch>]
 
 Không có `end` thì "bây giờ" là bucket mới nhất có dữ liệu (đúng khi replay dữ liệu cũ).
@@ -173,6 +173,8 @@ class AnalyticsReader:
                 rerank = query.get("rerank", ["bpr"])[0].strip().lower()
                 if rerank in {"", "none", "off"}:
                     rerank = None
+                elif rerank not in {"bpr", "als"}:
+                    raise ApiError(400, "rerank phải là bpr, als hoặc none")
                 mode = query.get("mode", [None])[0]
                 if mode is not None and mode not in {"bpr", "als", "realtime"}:
                     raise ApiError(400, "mode phải là bpr, als hoặc realtime")
@@ -274,14 +276,25 @@ class AnalyticsReader:
     def post(self, path: str, body: dict) -> dict:
         parts = [unquote(part) for part in path.strip("/").split("/") if part]
         if len(parts) == 4 and parts[0] == "users" and parts[2:] == ["recommendations", "click"]:
-            from stream.processing.recommend_store import record_penalty
+            from stream.processing.recommend_store import record_click, track_key
 
             track_id = str(body.get("track_id", "")).strip()
             if not track_id.startswith("t:"):
                 raise ApiError(400, "Cần track_id dạng t:<hash> (lấy từ danh sách gợi ý)")
+            # Bài gợi ý nào cũng có rec:track:<id> (recommend bỏ bài thiếu metadata), nên không có khóa này
+            # nghĩa là track_id gõ sai/bịa: không ghi phạt rác vào Redis.
+            if not self._call_redis(lambda client, key: client.exists(key), track_key(track_id)):
+                raise ApiError(404, f"Không có bài {track_id}")
+            # `shown`: danh sách gợi ý user đang thấy (theo hạng); các bài đứng trên bài được bấm bị tính "bỏ qua".
+            # Không gửi thì lấy từ lần gợi ý đã ghi (served) nếu có.
+            shown = body.get("shown")
+            if shown is not None and (not isinstance(shown, list) or len(shown) > 100
+                                      or not all(isinstance(item, str) for item in shown)):
+                raise ApiError(400, "shown phải là danh sách track_id (tối đa 100)")
             now = self.clock()
-            record_penalty(self.redis, parts[1], track_id, at=now)
-            return {"username": user_key(parts[1]), "track_id": track_id, "penalized_at": int(now)}
+            skipped = record_click(self.redis, parts[1], track_id, shown=shown, at=now)
+            return {"username": user_key(parts[1]), "track_id": track_id, "penalized_at": int(now),
+                    "skipped": skipped}
         raise ApiError(404, "Không có đường dẫn này")
 
     def gold_result(self, parts, query):
