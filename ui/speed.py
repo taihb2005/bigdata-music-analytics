@@ -164,10 +164,12 @@ def listener(base, get_json):
 
 
 def recommendations(base, get_json):
+    modes = {"BPR rerank": "bpr", "ALS rerank": "als", "Chỉ realtime": "realtime"}
     with st.form("speed_recommendations_form"):
-        left, right = st.columns([3, 1])
+        left, right, mode_column = st.columns([3, 1, 2])
         username = left.text_input("Tên người dùng Last.fm", max_chars=100).strip()
         limit = right.selectbox("Số bài gợi ý", [5, 10, 20, 50], index=1)
+        mode_label = mode_column.selectbox("Cách xếp hạng", list(modes))
         submitted = st.form_submit_button("Xem gợi ý", type="primary")
     if submitted:
         st.session_state.pop("speed_recommendations", None)
@@ -175,10 +177,12 @@ def recommendations(base, get_json):
         if not username:
             st.info("Nhập tên người dùng Last.fm.")
             return
+        params = {"k": limit, "record": 0, "mode": modes[mode_label]}
         data, error = get_json(
             base, f"users/{quote(username, safe='')}/recommendations",
-            {"k": limit, "record": 0}, timeout=4,
+            params, timeout=4,
         )
+        st.session_state.speed_recommendation_params = params
         st.session_state.speed_recommendations = username, data, error
     if "speed_recommendations" not in st.session_state:
         return
@@ -187,6 +191,15 @@ def recommendations(base, get_json):
         st.warning(error)
         return
     st.subheader(f"Gợi ý cho {username}")
+    active_params = st.session_state.get("speed_recommendation_params", {"k": limit, "record": 0})
+    active_mode = active_params.get("mode")
+    used_model = data.get("rerank_model")
+    if used_model:
+        st.caption(f"Đang dùng {used_model.upper()} rerank: 70% điểm realtime + 30% điểm model.")
+    elif active_mode in {"bpr", "als"}:
+        st.caption(f"User chưa có điểm {active_mode.upper()} khả dụng; danh sách hiện dùng điểm realtime.")
+    else:
+        st.caption("Đang dùng điểm realtime, không cộng điểm ALS/BPR.")
     comparison = st.session_state.get("speed_click_comparison")
     if comparison and comparison["username"] == username:
         st.success(f"Đã ghi nhận bấm nghe: {comparison['track']} · {comparison['artist']}")
@@ -226,7 +239,7 @@ def recommendations(base, get_json):
         except (HTTPError, URLError, TimeoutError, ValueError) as exc:
             st.error(f"Chưa ghi nhận được lần bấm nghe: {exc}")
             return
-        updated, fetch_error = get_json(base, path, {"k": len(items), "record": 0}, timeout=4)
+        updated, fetch_error = get_json(base, path, active_params, timeout=4)
         if fetch_error:
             st.warning(f"Đã ghi nhận bấm nghe. Chưa tải lại được gợi ý: {fetch_error}")
             return
@@ -248,7 +261,7 @@ def recommendations(base, get_json):
 
 def speed_dashboard(base, get_json):
     if st.session_state.get("speed_api") != base:
-        for key in ("speed_trending", "speed_listener", "speed_recommendations", "speed_click_comparison"):
+        for key in ("speed_trending", "speed_listener", "speed_recommendations", "speed_click_comparison", "speed_recommendation_params"):
             st.session_state.pop(key, None)
         st.session_state.speed_api = base
     with st.container(key="speed_sections"):

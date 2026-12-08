@@ -173,6 +173,11 @@ class AnalyticsReader:
                 rerank = query.get("rerank", ["bpr"])[0].strip().lower()
                 if rerank in {"", "none", "off"}:
                     rerank = None
+                mode = query.get("mode", [None])[0]
+                if mode is not None and mode not in {"bpr", "als", "realtime"}:
+                    raise ApiError(400, "mode phải là bpr, als hoặc realtime")
+                if mode is not None:
+                    rerank = None if mode == "realtime" else mode
                 data = recommend(
                     self.redis, username,
                     k=_int_param(query, "k", 10, 1, 50), anchors=_int_param(query, "anchors", 5, 1, 20),
@@ -180,6 +185,8 @@ class AnalyticsReader:
                     rerank_model=rerank,
                     rerank_weight=_float_param(query, "rerank_weight", DEFAULT_RERANK_WEIGHT, 0.0, 1.0),
                     now=self.clock(),
+                    factor_scores={} if mode == "realtime" else None,
+                    fallback_model=mode is None,
                 )
                 # Ghi lại bài đã gợi ý: nếu sau đó user nghe đúng bài này (scrobble về qua Kafka), speed
                 # coi là bấm nghe gợi ý và phạt bài đó (recommend_store.update_recommendation_state).

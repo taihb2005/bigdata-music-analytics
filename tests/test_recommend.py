@@ -162,6 +162,27 @@ class RecommendTests(unittest.TestCase):
         self.assertEqual(result["items"][0]["source"], "als_rerank")
 
 
+    def test_explicit_model_does_not_silently_use_other_model(self) -> None:
+        from stream.processing.model_scores import model_scores_key
+
+        listen(self.r, "carol", "A", uts=T0 + 90_000)
+        self.r.zadd(model_scores_key("carol", "als"), {tid("C"): 10.0})
+        result = recommend(self.r, "carol", rerank_model="bpr", fallback_model=False)
+        self.assertIsNone(result["rerank_model"])
+        self.assertEqual(result["items"][0]["track"], "B")
+
+    def test_realtime_only_ignores_available_models(self) -> None:
+        from stream.processing.model_scores import model_scores_key
+
+        listen(self.r, "carol", "A", uts=T0 + 90_000)
+        baseline = recommend(self.r, "carol", rerank_model=None, factor_scores={})
+        for model in ("bpr", "als"):
+            self.r.zadd(model_scores_key("carol", model), {tid("C"): 100.0})
+        result = recommend(self.r, "carol", rerank_model=None, factor_scores={})
+        self.assertEqual(result["items"], baseline["items"])
+        self.assertIsNone(result["rerank_model"])
+
+
 class PenaltyTests(unittest.TestCase):
     """Bài gợi ý user đã bấm nghe bị giảm điểm (giảm dần theo thời gian) để nhường chỗ cho bài khác."""
 

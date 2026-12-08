@@ -228,6 +228,7 @@ def recommend(
     rerank_weight: float = DEFAULT_RERANK_WEIGHT,
     apply_penalties: bool = True,
     now: float | None = None,
+    fallback_model: bool = True,
 ) -> dict[str, Any]:
     """Top-k bài gợi ý cho user, kèm lý do. Không có lịch sử thì trả bài đang thịnh hành.
 
@@ -287,7 +288,8 @@ def recommend(
         if rerank_model not in {"als", "bpr"}:
             raise ValueError("rerank_model phải là 'als', 'bpr' hoặc None")
         # Model được chọn chưa có điểm cho user (chưa train/hết hạn) thì dùng model còn lại.
-        for name in (rerank_model, "als" if rerank_model == "bpr" else "bpr"):
+        model_order = (rerank_model, "als" if rerank_model == "bpr" else "bpr") if fallback_model else (rerank_model,)
+        for name in model_order:
             model_scores = {
                 track_id: score
                 for track_id, score in load_model_scores(client, username, model=name, limit=candidate_limit).items()
