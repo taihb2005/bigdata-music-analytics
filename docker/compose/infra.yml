@@ -5,6 +5,7 @@ services:
   kafka:
     profiles: ["batch", "stream", "legacy", "all"]
     image: apache/kafka:latest
+    container_name: kafka_container
     hostname: kafka
     restart: unless-stopped
     mem_limit: ${KAFKA_MEM_LIMIT:-768m}
@@ -46,6 +47,7 @@ services:
   minio:
     profiles: ["batch", "gold", "all"]
     image: taihb2005/minio:1.0.0
+    container_name: datalake
     hostname: minio
     restart: unless-stopped
     mem_limit: ${MINIO_MEM_LIMIT:-384m}
