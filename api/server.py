@@ -5,13 +5,14 @@ the legacy stream interface. The serving command starts batch.gold.api.
 
 Các đường dẫn của speed layer (chạy bằng python -m stream.api.server):
   GET /health
+  GET /users?q=<chuỗi>&model=bpr|als&limit=1000      danh sách user (nhiều lượt nghe trước), quét Redis ở nền
   GET /users/<username>/analytics?top=10&recent=10   thống kê của user (Redis)
   GET /users/<username>/trend?n=20                   xu hướng N lượt nghe gần nhất (Redis)
   GET /users/<username>/events?limit=20              scrobble mới nhất (HBase)
   GET /users/<username>/recommendations?k=10         gợi ý bài nghe tiếp, dựa vào bài vừa nghe (Redis)
       &rerank=bpr|als|none&rerank_weight=0.3           trộn với model của batch (mặc định BPR, 0.3)
       &record=0                                         không ghi lại danh sách đã gợi ý (mặc định có ghi)
-  POST /users/<username>/recommendations/click       {"track_id": "t:..."}: user bấm nghe bài gợi ý -> phạt bài đó
+  POST /users/<username>/recommendations/click       {"track_id": "t:...", "shown": [...]}: phạt bài được bấm, bài đứng trên bị tính "bỏ qua"
   GET /global/top?kind=tracks|artists|albums&window=5m|15m|1h|6h|24h&k=10[&end=<epoch>]
 
 Không có `end` thì "bây giờ" là bucket mới nhất có dữ liệu (đúng khi replay dữ liệu cũ).
@@ -112,14 +113,83 @@ class PooledHBaseReader:
         return []
 
 
+class UserDirectory:
+    """Danh sách user cho UI chọn, quét Redis trong luồng nền và giữ trong bộ nhớ.
+
+    Quét cả keyspace (list_users) mất cỡ chục giây, lâu hơn timeout của UI, nên request chỉ đọc bản đã có.
+    Bản cũ hơn `max_age` giây vẫn được trả ngay, đồng thời quét lại ở nền; chưa có bản nào thì báo 503.
+    """
+
+    def __init__(self, load, max_age: float = 600, clock=time.time) -> None:
+        self._load = load
+        self.max_age = max_age
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._users: list[dict] | None = None
+        self._built_at: float | None = None
+        self._error: str | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def building(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def refresh(self, wait: bool = False) -> None:
+        """Quét lại ở nền (bỏ qua nếu đang quét); `wait` để chờ xong (dùng trong test)."""
+        with self._lock:
+            if not self.building:
+                self._thread = threading.Thread(target=self._run, name="user-directory", daemon=True)
+                self._thread.start()
+            thread = self._thread
+        if wait:
+            thread.join()
+
+    def _run(self) -> None:
+        try:
+            users = self._load()
+        except Exception as exc:  # noqa: BLE001 (Redis lỗi: giữ bản cũ, lần gọi sau thử lại)
+            self._error = str(exc)
+            return
+        self._users, self._built_at, self._error = users, self.clock(), None
+
+    def snapshot(self) -> tuple[list[dict], float]:
+        users, built_at = self._users, self._built_at
+        if users is None or self.clock() - built_at > self.max_age:
+            self.refresh()
+        if users is None:
+            detail = f" (lần trước lỗi: {self._error})" if self._error else ""
+            raise ApiError(503, f"Đang tạo danh sách user, thử lại sau ít phút{detail}")
+        return users, built_at
+
+
 class AnalyticsReader:
     """Gom các lần đọc MinIO Gold / Redis / HBase thành các hàm trả về dict (tách khỏi HTTP để test)."""
 
-    def __init__(self, redis_client, store=None, clock=time.time, gold_store=None) -> None:
+    def __init__(
+        self,
+        redis_client,
+        store=None,
+        clock=time.time,
+        gold_store=None,
+        gold_rec_store=None,
+    ) -> None:
         self.redis = redis_client
         self.store = store
         self.clock = clock
         self.gold = gold_store
+        self.users = None
+        if redis_client is not None:
+            from stream.storage.redis_reader import list_users
+
+            self.users = UserDirectory(lambda: list_users(redis_client), clock=clock)
+        if gold_rec_store is not None:
+            self.gold_rec = gold_rec_store
+        elif gold_store is not None:
+            from batch.gold.api import _derive_recommendation_store
+
+            self.gold_rec = _derive_recommendation_store(gold_store)
+        else:
+            self.gold_rec = None
 
     def _call_redis(self, fn, *args, **kwargs):
         if self.redis is None:
@@ -137,6 +207,20 @@ class AnalyticsReader:
             available = getattr(self.store, "available", None)
             hbase = self.store is not None and (available() if callable(available) else True)
             return {"status": "ok", "hbase": hbase}
+        if parts == ["users"]:
+            if self.users is None:
+                raise ApiError(503, "Redis chưa sẵn sàng")
+            users, built_at = self.users.snapshot()
+            text = query.get("q", [""])[0].strip().lower()
+            model = query.get("model", [""])[0].strip().lower()
+            if model and model not in {"bpr", "als"}:
+                raise ApiError(400, "model phải là bpr hoặc als")
+            matched = [user for user in users
+                       if text in user["username"] and (not model or model in user["models"])]
+            return {"total": len(matched), "built_at": int(built_at), "building": self.users.building,
+                    "users": matched[:_int_param(query, "limit", 1000, 1, 20000)]}
+        if parts[:3] == ["batch", "gold", "recommendations"]:
+            return self.gold_recommendations_result(parts[3:], query)
         if parts[:2] == ["batch", "gold"]:
             return self.gold_result(parts[2:], query)
         if len(parts) == 3 and parts[0] == "users":
@@ -156,6 +240,13 @@ class AnalyticsReader:
                 rerank = query.get("rerank", ["bpr"])[0].strip().lower()
                 if rerank in {"", "none", "off"}:
                     rerank = None
+                elif rerank not in {"bpr", "als"}:
+                    raise ApiError(400, "rerank phải là bpr, als hoặc none")
+                mode = query.get("mode", [None])[0]
+                if mode is not None and mode not in {"bpr", "als", "realtime"}:
+                    raise ApiError(400, "mode phải là bpr, als hoặc realtime")
+                if mode is not None:
+                    rerank = None if mode == "realtime" else mode
                 data = recommend(
                     self.redis, username,
                     k=_int_param(query, "k", 10, 1, 50), anchors=_int_param(query, "anchors", 5, 1, 20),
@@ -163,6 +254,8 @@ class AnalyticsReader:
                     rerank_model=rerank,
                     rerank_weight=_float_param(query, "rerank_weight", DEFAULT_RERANK_WEIGHT, 0.0, 1.0),
                     now=self.clock(),
+                    factor_scores={} if mode == "realtime" else None,
+                    fallback_model=mode is None,
                 )
                 # Ghi lại bài đã gợi ý: nếu sau đó user nghe đúng bài này (scrobble về qua Kafka), speed
                 # coi là bấm nghe gợi ý và phạt bài đó (recommend_store.update_recommendation_state).
@@ -205,17 +298,70 @@ class AnalyticsReader:
             )
         raise ApiError(404, "Không có đường dẫn này")
 
+    def gold_recommendations_result(self, parts, query):
+        if self.gold_rec is None:
+            raise ApiError(503, "API chưa cấu hình kho Gold")
+        from batch.common.config import (
+            RECOMMENDATION_TABLES,
+            USER_RECOMMENDATIONS_TABLE,
+        )
+        from batch.gold.catalog import RUN_ID
+
+        if len(parts) > 1 or (parts and parts[0] not in RECOMMENDATION_TABLES):
+            raise ApiError(404, "Không có bảng gợi ý Gold này")
+        run = query.get("run_id", [None])[0]
+        if run is not None and not RUN_ID.fullmatch(run):
+            raise ApiError(400, "run_id không hợp lệ")
+        limit = _int_param(query, "limit", 100, 1, 1000)
+        offset = _int_param(query, "offset", 0, 0, 2**63 - 1)
+        try:
+            manifest = self.gold_rec.manifest(run) if run else self.gold_rec.latest()
+            if manifest is None:
+                raise ApiError(
+                    404,
+                    "Chưa có lần xuất gợi ý Gold hoàn tất" if not run else "Không tìm thấy lần xuất gợi ý Gold",
+                )
+            if not parts:
+                return manifest
+            table = parts[0]
+            user_id = query.get("user_id", [""])[0].strip()
+            if user_id and table != USER_RECOMMENDATIONS_TABLE:
+                raise ApiError(400, "Bảng này không có bộ lọc user_id")
+            return self.gold_rec.page(
+                manifest,
+                table,
+                offset,
+                limit,
+                user_id=user_id or None,
+            )
+        except ApiError:
+            raise
+        except Exception as exc:
+            print(f"Gold recommendations storage error: {type(exc).__name__}", file=sys.stderr)
+            raise ApiError(503, "Chưa đọc được dữ liệu gợi ý Gold từ MinIO") from exc
+
     def post(self, path: str, body: dict) -> dict:
         parts = [unquote(part) for part in path.strip("/").split("/") if part]
         if len(parts) == 4 and parts[0] == "users" and parts[2:] == ["recommendations", "click"]:
-            from stream.processing.recommend_store import record_penalty
+            from stream.processing.recommend_store import record_click, track_key
 
             track_id = str(body.get("track_id", "")).strip()
             if not track_id.startswith("t:"):
                 raise ApiError(400, "Cần track_id dạng t:<hash> (lấy từ danh sách gợi ý)")
+            # Bài gợi ý nào cũng có rec:track:<id> (recommend bỏ bài thiếu metadata), nên không có khóa này
+            # nghĩa là track_id gõ sai/bịa: không ghi phạt rác vào Redis.
+            if not self._call_redis(lambda client, key: client.exists(key), track_key(track_id)):
+                raise ApiError(404, f"Không có bài {track_id}")
+            # `shown`: danh sách gợi ý user đang thấy (theo hạng); các bài đứng trên bài được bấm bị tính "bỏ qua".
+            # Không gửi thì lấy từ lần gợi ý đã ghi (served) nếu có.
+            shown = body.get("shown")
+            if shown is not None and (not isinstance(shown, list) or len(shown) > 100
+                                      or not all(isinstance(item, str) for item in shown)):
+                raise ApiError(400, "shown phải là danh sách track_id (tối đa 100)")
             now = self.clock()
-            record_penalty(self.redis, parts[1], track_id, at=now)
-            return {"username": user_key(parts[1]), "track_id": track_id, "penalized_at": int(now)}
+            skipped = record_click(self.redis, parts[1], track_id, shown=shown, at=now)
+            return {"username": user_key(parts[1]), "track_id": track_id, "penalized_at": int(now),
+                    "skipped": skipped}
         raise ApiError(404, "Không có đường dẫn này")
 
     def gold_result(self, parts, query):
@@ -234,7 +380,16 @@ class AnalyticsReader:
             manifest = self.gold.manifest(run) if run else self.gold.latest()
             if manifest is None:
                 raise ApiError(404, "Chưa có lần xuất Gold hoàn tất" if not run else "Không tìm thấy lần xuất Gold")
-            return self.gold.page(manifest, parts[0], offset, limit) if parts else manifest
+            if not parts:
+                return manifest
+            table = parts[0]
+            user_id = query.get("user_id", [""])[0].strip()
+            peer = query.get("peer", [""])[0].strip()
+            if user_id and table not in ("user_genre_top", "genre_diversity", "genre_similarity"):
+                raise ApiError(400, "Bảng này không có bộ lọc user_id")
+            if peer and (not user_id or table != "genre_similarity" or peer == user_id):
+                raise ApiError(400, "Chọn hai user khác nhau trong bảng so sánh gu")
+            return self.gold.page(manifest, table, offset, limit, user_id=user_id or None, peer=peer or None)
         except ApiError:
             raise
         except Exception as exc:
@@ -310,14 +465,19 @@ def main() -> None:
         print(f"Không dùng được HBase ({exc}); /events sẽ trả 503.")
         store = None
     gold = None
+    gold_rec = None
     try:
         from batch.gold.catalog import Settings
+        from batch.gold.delta_recommendations import DeltaRecommendationStore
         from batch.gold.parquet import GoldStore
 
         gold = GoldStore(Settings.from_env())
+        gold_rec = DeltaRecommendationStore(Settings.for_als_recommendations())
     except (ImportError, ValueError) as exc:
         print(f"Gold API chưa sẵn sàng ({type(exc).__name__})", file=sys.stderr)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(AnalyticsReader(redis_client, store, gold_store=gold)))
+    reader = AnalyticsReader(redis_client, store, gold_store=gold, gold_rec_store=gold_rec)
+    reader.users.refresh()  # quét sẵn danh sách user để UI mở lần đầu không phải chờ
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(reader))
     print(f"API nghe ở http://{args.host}:{args.port}")
     try:
         server.serve_forever()

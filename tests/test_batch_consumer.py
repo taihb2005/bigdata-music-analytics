@@ -98,14 +98,15 @@ class TestBatchConsumerConfig(unittest.TestCase):
             if os.path.exists(temp_env_path):
                 os.remove(temp_env_path)
 
-    def test_default_flush_interval_is_one_window_hour(self) -> None:
+    def test_consumer_from_env_requires_flush_interval_without_fallback(self) -> None:
         import os
         from unittest.mock import patch
 
         self.assertEqual(BatchConsumerConfig().flush_interval_seconds, 3600.0)
         cleaned_env = {k: v for k, v in os.environ.items() if k != "BATCH_FLUSH_INTERVAL_SECONDS"}
         with patch("batch.common.config.load_env"), patch.dict(os.environ, cleaned_env, clear=True):
-            self.assertEqual(BatchConsumerConfig.from_env_and_args().flush_interval_seconds, 3600.0)
+            with self.assertRaises(ValueError):
+                BatchConsumerConfig.from_env_and_args()
 
 
 class TestPartitionBuffer(unittest.TestCase):

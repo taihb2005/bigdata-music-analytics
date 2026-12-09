@@ -23,12 +23,23 @@ Message của producer batch đã kèm metadata (thời lượng bài, tag), nê
 curl "localhost:8002/users/<username>/recommendations?k=10"     # tùy chọn: anchors=5, per_artist=2
 ```
 
-Speed gợi ý dựa vào **những bài user vừa nghe** (`stream/processing/recommend_store.py`). ALS/BPR do batch train trên toàn bộ lịch sử; phần của speed là thành phần thời gian thực:
+Speed gợi ý dựa vào **những bài user vừa nghe** (`stream/processing/recommend_store.py`). Phần chính là thành phần thời gian thực; điểm ALS/BPR (train trên toàn bộ lịch sử Silver) chỉ dùng để xếp hạng lại:
 
 - **Đồ thị "nghe cùng nhau"**, cập nhật ở mỗi micro-batch: hai bài cùng một user nghe cách nhau ≤ 30 phút (theo lúc nghe, nên event lệch thứ tự vẫn ghép đúng) được cộng một điểm. Mỗi bài giữ tối đa 50 láng giềng, mọi khóa có TTL 30 ngày.
-- **Điểm** = 1.0·nghe-cùng + 0.3·cùng-nghệ-sĩ + 0.1·thịnh-hành-24h (+ 1.0·điểm BPR/ALS khi batch xuất item factors), mỗi nguồn chuẩn hóa về [0, 1]; bài nghe gần nhất nặng ký nhất (bài trước đó ×0.5, rồi ×0.25...).
+- **Điểm** = 1.0·nghe-cùng + 0.3·cùng-nghệ-sĩ + 0.1·thịnh-hành-24h (xếp hạng lại bằng điểm BPR/ALS, `rerank_weight` 0.3), mỗi nguồn chuẩn hóa về [0, 1]; bài nghe gần nhất nặng ký nhất (bài trước đó ×0.5, rồi ×0.25...).
 - Bỏ bài user vừa nghe, tối đa 2 bài mỗi nghệ sĩ, mỗi gợi ý kèm lý do (`reason`). User chưa có lịch sử thì trả bài đang thịnh hành.
-- Khóa bài hát là `track_id` chung (`common/ids.py`), khớp với batch, để ghép điểm BPR/ALS sau này.
+- Khóa bài hát là `track_id` chung (`common/ids.py`), khớp với batch, để ghép điểm BPR/ALS.
+
+Điểm ALS/BPR do **batch train** (DAG `music_gold_bpr_daily` 00:45, `music_speed_models_daily` 09:00 giờ VN) và
+xuất lên `gold/recommendation/<als|bpr>/<epoch>/` trên MinIO của batch. Speed **tự kéo** bản mới nhất về
+`redis-speed` (chỉ đọc MinIO, batch không cần cổng hay mật khẩu Redis của speed):
+
+```bash
+python -m stream.tools.pull_model_scores       # đặt lịch hằng ngày (máy speed: 09:30); TTL 7 ngày tính từ lúc batch train
+python -m stream.tools.train_model_scores      # dự phòng: speed tự train từ Silver nếu batch ngừng xuất
+```
+
+Chi tiết: `docs/recommendation-current.md` mục 1.1.
 
 Dữ liệu đã xử lý trước khi có phần gợi ý thì nạp bù (khử trùng theo `event_id`, chạy lại không đếm dôi):
 
@@ -43,12 +54,12 @@ Mặc định speed đọc Kafka trong compose này (`kafka:9094`). Muốn đọ
 ```bash
 SPEED_KAFKA_BOOTSTRAP=100.72.238.14:9092      # máy chạy Kafka chung, cần Tailscale
 SPEED_CHECKPOINT=spark-speed-layer-v7-team    # BẮT BUỘC đổi khi đổi Kafka: offset hai Kafka khác nhau
-SPEED_MAX_OFFSETS_PER_TRIGGER=10000           # đọc bù nhanh hơn (mặc định 2000)
+STREAM_MAX_OFFSETS_PER_TRIGGER=10000           # đọc bù nhanh hơn (mặc định 2000)
 ```
 
 Rồi tạo lại riêng Spark: `docker compose --profile stream up -d --no-deps spark-speed-layer`. Replay (`replay`, `replay-real`) cũng ghi vào Kafka này, vào topic `events.demo.lastfm` mà batch consumer không đọc.
 
-Khi đọc Kafka chung thì **tắt producer trên máy mình** (`docker compose stop celery-beat celery-worker`): hai máy cùng chạy producer với cùng API key Last.fm sẽ gọi trùng và dễ bị lỗi 29. Lần `docker compose --profile all up -d` sau sẽ bật lại hai service này, nhớ dừng lại.
+Khi đọc Kafka chung, dùng profile `stream` trên máy speed. Nếu máy này cũng chạy Airflow, tạm dừng lịch `music_batch_hourly` bằng `docker compose exec airflow-scheduler airflow dags pause music_batch_hourly` để tránh hai máy cùng gọi Last.fm bằng một API key.
 
 ## Demo thời gian thực bằng dữ liệu thật
 
@@ -58,6 +69,16 @@ Producer batch lấy dữ liệu theo giờ, nên lượt nghe thật tới spee
 docker compose --profile replay run --rm replay-real                          # 5 event/giây
 $env:REPLAY_RATE=20; docker compose --profile replay run --rm replay-real     # đổi tốc độ (đặt trên máy host, -e không có tác dụng)
 ```
+
+`replay-real` phát **toàn bộ** các lần chạy (khoảng 56 nghìn lượt, từ tháng 7 tới 29/11) theo thứ tự lúc nghe, nên phải gửi gần hết mới tới đoạn "gần bây giờ". Như vậy cửa sổ 5 phút/1 giờ trống rất lâu. Để demo, dùng chế độ **live**: cắt N phút cuối ra file nhỏ (đọc nhanh, không phải đọc lại 689 MB), rồi gửi đúng nhịp lúc nghe thật, với lúc nghe = lúc gửi. 60 phút cuối có 3.693 lượt, khoảng 1 lượt/giây, và không lượt nào bị tính là đến muộn.
+
+```powershell
+python stream/producer/replay_scrobbles.py --file data/producer/runs --last-minutes 60 --save data/replay/demo_live.jsonl   # một lần, ~20 giây
+docker run --rm --network music-net -v "${PWD}\data\replay:/app/replay:ro" -v "${PWD}\stream\producer:/app/stream/producer:ro" `
+  music-stream:local python -u stream/producer/replay_scrobbles.py --bootstrap-servers kafka:9094 --file /app/replay/demo_live.jsonl --live   # --speed 2 để tua nhanh
+```
+
+Phải gửi qua mạng Docker (`kafka:9094`). Cổng 9092 trên host quảng bá địa chỉ Kafka của máy batch, nên client chạy ngoài Docker sẽ ghi nhầm sang Kafka bên đó. Mỗi lần phát lại tạo `event_id` mới, nên lượt nghe demo được cộng vào thống kê của user.
 
 - Bài, nghệ sĩ, thời lượng, tag là dữ liệu thật; chỉ thời điểm nghe được dời (giữ khoảng cách giữa các lượt nghe), và `event_id` được tính lại theo công thức của producer.
 - Các lần chạy chồng nhau được khử trùng theo `event_id` rồi phát theo thứ tự thời gian. Ghi vào `events.demo.lastfm`, nên không lẫn vào Bronze.
@@ -85,11 +106,11 @@ docker compose --profile replay run --rm replay python stream/producer/replay_sc
 Spark **chỉ đọc Kafka** (`events.bronze.lastfm`, `events.demo.lastfm`) rồi gọi `stream/processing/pipeline.py::process_events` cho từng partition. Message batch không có trường `user`, nên Spark lấy username từ `user_profile.name`. Không có watermark hay cửa sổ stateful của Spark. Thay vào đó:
 
 - **Metadata có sẵn:** với message batch (`schema_version` = `"1.0"`), thời lượng bài và tag lấy thẳng từ message (`track_metadata`, `artist_metadata`), không gửi `metadata.request`.
-- **Khử trùng** `event_id` (do producer tính) bằng Lua trên Redis (khóa có TTL `--dedupe-days`, mặc định 7 ngày); chạy lại micro-batch hay replay hai lần không đếm dôi.
+- **Khử trùng** `event_id` (do producer tính) bằng Lua trên Redis (khóa có TTL `--dedupe-days`, mặc định 7 ngày); chạy lại micro-batch hay replay hai lần không đếm dôi. Phần gợi ý dùng chung khóa này (chỉ cập nhật khi event mới); `rec:seen:<event_id>` chỉ dùng khi nạp bù bằng `backfill_recs` / `evaluate_recs`.
 - **Mọi khóa Redis đều có TTL** (thống kê toàn thời gian của user: `--user-ttl-days` 90, gia hạn mỗi lần nghe) và Redis chạy `noeviction`: đầy bộ nhớ thì báo lỗi ghi chứ không lặng lẽ xóa khóa khử trùng.
 - Khóa user **không phân biệt hoa thường** (`Alice` = `alice`), khớp `fact_listen.user_id`.
 - Khi khởi động, Spark so checkpoint với offset Kafka; nếu checkpoint đi trước (topic bị tạo lại) thì dừng và báo lỗi, thay vì bỏ qua message mới.
-- **Thống kê theo user** (tổng, theo ngày, top bài/nghệ sĩ/album, 50 lượt gần nhất). Thành viên của top bài và album có dạng `nghệ sĩ - tên`, nên hai bài cùng tên của hai nghệ sĩ không bị gộp.
+- **Thống kê theo user** (tổng và top bài/nghệ sĩ/album cộng dồn, summary theo ngày, 50 lượt gần nhất). Theo ngày chỉ giữ summary (lượt nghe, yêu thích, thời lượng) để ghi snapshot HBase; không giữ top theo ngày. Thành viên của top bài và album có dạng `nghệ sĩ - tên`, nên hai bài cùng tên của hai nghệ sĩ không bị gộp.
 - **Top-K toàn cục** theo cửa sổ 5 phút và 1 giờ, tính theo **thời gian nghe** (không phải thời gian xử lý).
 - **HBase** (tầng serving): `music_scrobble_events` (event thô), `fact_listen` (dòng phẳng khớp bảng trường nhóm đã chốt: `docs/fields.csv`), snapshot theo user/ngày (ghi một lần mỗi user mỗi partition, không ghi cho từng event) và các bảng metadata.
 - Event đến muộn (> `--late-after-seconds`, mặc định 1800) được ghi thêm vào `music_late_events`. Với message batch, độ trễ tính từ `trigger_time` (lúc cửa sổ producer đóng), vì producer lấy trọn giờ trước nên tính từ lúc nghe thì event nào cũng trễ tới 1 giờ.
@@ -99,6 +120,7 @@ Spark **chỉ đọc Kafka** (`events.bronze.lastfm`, `events.demo.lastfm`) rồ
 ## API
 
 ```bash
+curl "localhost:8002/users?q=abc&model=bpr&limit=50"        # danh sách user (nhiều lượt nghe trước); quét Redis ở nền, làm mới 10 phút/lần
 curl "localhost:8002/users/<username>/recommendations?k=10"   # gợi ý bài nghe tiếp (rerank BPR/ALS)
 curl "localhost:8002/users/<username>/analytics?top=10&recent=10"
 curl "localhost:8002/users/<username>/trend?n=20"            # xu hướng N lượt nghe gần nhất

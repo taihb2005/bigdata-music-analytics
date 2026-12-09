@@ -5,8 +5,7 @@
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PRODUCER_OUTPUT_DIR=/app/output
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
@@ -20,13 +19,11 @@ RUN apt-get update \
 
 COPY common /app/common
 COPY batch /app/batch
-# Task train_models import lười `stream.*` (ghi điểm model vào Redis speed). Celery chỉ thêm CWD vào sys.path
-# lúc nạp app rồi gỡ ra, nên cần /app cố định trên path.
 COPY stream /app/stream
 ENV PYTHONPATH=/app
 COPY dataset/users /app/dataset/users
 COPY tests /app/tests
 
-RUN mkdir -p /app/output
+RUN mkdir -p /app/data/producer /app/data/delta
 
 CMD ["python", "-m", "batch.bronze.producer", "--help"]

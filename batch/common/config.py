@@ -3,27 +3,24 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from common.env import PROJECT_ROOT, load_env
-
-DEFAULT_USERS_FILE = PROJECT_ROOT / "dataset" / "users" / "showoffs_all_users.json"
+from common.env import (
+    PROJECT_ROOT,
+    load_env,
+    require_env,
+    require_env_bool,
+    require_env_float,
+    require_env_int,
+)
 
 
 # ==============================================================================
 # 0. Tiện ích nạp môi trường & chuyển đổi kiểu dữ liệu
 # ==============================================================================
 load_env()
-
-
-def _env_bool(key: str, default: bool = False) -> bool:
-    raw = os.getenv(key)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("true", "1", "yes", "on")
 
 
 def parse_size_bytes(value: str | int) -> int:
@@ -91,22 +88,19 @@ class MinioConfig:
     prefix: str = "events"
 
     @classmethod
-    def from_env(
-        cls,
-        default_bucket: str = "bronze",
-        default_prefix: str = "events",
-    ) -> "MinioConfig":
-        endpoint_raw = os.getenv("MINIO_ENDPOINT", "localhost:9000")
-        secure_override = _env_bool("MINIO_SECURE") if "MINIO_SECURE" in os.environ else None
+    def from_env(cls) -> "MinioConfig":
+        load_env()
+        endpoint_raw = require_env("MINIO_ENDPOINT")
+        secure_override = require_env_bool("MINIO_SECURE")
         clean_ep, is_secure = sanitize_minio_endpoint(endpoint_raw, secure_override)
 
         return cls(
             endpoint=clean_ep,
-            access_key=os.getenv("MINIO_ACCESS_KEY") or os.getenv("MINIO_ROOT_USER") or "minio",
-            secret_key=os.getenv("MINIO_SECRET_KEY") or os.getenv("MINIO_ROOT_PASSWORD") or "minio123",
+            access_key=require_env("MINIO_ACCESS_KEY"),
+            secret_key=require_env("MINIO_SECRET_KEY"),
             secure=is_secure,
-            bucket=os.getenv("MINIO_BUCKET") or default_bucket,
-            prefix=os.getenv("MINIO_PREFIX", default_prefix),
+            bucket=require_env("MINIO_BUCKET"),
+            prefix=require_env("MINIO_PREFIX", allow_empty=True),
         )
 
     def apply_args(
@@ -218,21 +212,18 @@ def load_users_from_file(
 
 
 def _default_users_file() -> Path:
-    raw = os.getenv("LASTFM_USERS_FILE")
-    if raw is None:
-        return DEFAULT_USERS_FILE
-    stripped = raw.strip()
-    return Path(stripped) if stripped else Path("")
+    raw = require_env("LASTFM_USERS_FILE", allow_empty=True)
+    return Path(raw) if raw else Path("")
 
 
 def _default_users() -> tuple[str, ...]:
     users_file = _default_users_file()
     if str(users_file).strip() not in ("", "."):
-        statuses = _parse_user_statuses(os.getenv("LASTFM_USER_STATUSES", "all"))
+        statuses = _parse_user_statuses(require_env("LASTFM_USER_STATUSES"))
         loaded = load_users_from_file(users_file, statuses)
         if loaded:
             return loaded
-    return tuple(dict.fromkeys(u.strip() for u in os.getenv("LASTFM_USERS", "").split(",") if u.strip()))
+    return tuple(dict.fromkeys(u.strip() for u in require_env("LASTFM_USERS", allow_empty=True).split(",") if u.strip()))
 
 
 # ==============================================================================
@@ -242,18 +233,18 @@ def _default_users() -> tuple[str, ...]:
 class BatchProducerConfig:
     """Cấu hình dùng chung cho Producer của Batch Pipeline."""
 
-    api_key: str = field(default_factory=lambda: os.getenv("LASTFM_API_KEY", ""), repr=False)
+    api_key: str = field(default_factory=lambda: require_env("LASTFM_API_KEY"), repr=False)
     users_file: Path = field(default_factory=_default_users_file)
     user_statuses: tuple[str, ...] = field(
-        default_factory=lambda: _parse_user_statuses(os.getenv("LASTFM_USER_STATUSES", "all"))
+        default_factory=lambda: _parse_user_statuses(require_env("LASTFM_USER_STATUSES"))
     )
     users: tuple[str, ...] = field(default_factory=_default_users)
-    bootstrap: str = field(default_factory=lambda: os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"))
-    topic: str = field(default_factory=lambda: os.getenv("KAFKA_TOPIC", "events.bronze.lastfm"))
-    dlq: str = field(default_factory=lambda: os.getenv("KAFKA_DLQ_TOPIC", "events.bronze.dead-letter"))
-    demo_topic: str = field(default_factory=lambda: os.getenv("KAFKA_DEMO_TOPIC", "events.demo.lastfm"))
-    output: Path = field(default_factory=lambda: Path(os.getenv("PRODUCER_OUTPUT_DIR", "data/producer")))
-    interval: float = field(default_factory=lambda: float(os.getenv("LASTFM_MIN_INTERVAL", "0.4")))
+    bootstrap: str = field(default_factory=lambda: require_env("KAFKA_BOOTSTRAP_SERVERS"))
+    topic: str = field(default_factory=lambda: require_env("KAFKA_TOPIC"))
+    dlq: str = field(default_factory=lambda: require_env("KAFKA_DLQ_TOPIC"))
+    demo_topic: str = field(default_factory=lambda: require_env("KAFKA_DEMO_TOPIC"))
+    output: Path = field(default_factory=lambda: Path(require_env("PRODUCER_OUTPUT_DIR")))
+    interval: float = field(default_factory=lambda: require_env_float("LASTFM_MIN_INTERVAL", minimum=0.0))
 
     def resolve_users(self) -> tuple[str, ...]:
         """Đọc động danh sách user từ users_file (nếu có), ngược lại fallback về self.users."""
@@ -419,14 +410,14 @@ class BatchConsumerConfig:
     def from_env_and_args(cls, args: argparse.Namespace | None = None) -> "BatchConsumerConfig":
         load_env()
         cfg = cls(
-            bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
-            topic=os.getenv("KAFKA_TOPIC", "events.bronze.lastfm"),
-            group_id=os.getenv("KAFKA_GROUP_ID", "batch-bronze-consumer"),
-            dlq_topic=os.getenv("KAFKA_DLQ_TOPIC", "events.bronze.dead-letter"),
+            bootstrap_servers=require_env("KAFKA_BOOTSTRAP_SERVERS"),
+            topic=require_env("KAFKA_TOPIC"),
+            group_id=require_env("KAFKA_GROUP_ID"),
+            dlq_topic=require_env("KAFKA_DLQ_TOPIC"),
             storage=MinioConfig.from_env(),
-            max_buffer_size_bytes=parse_size_bytes(os.getenv("BATCH_BUFFER_SIZE_BYTES", str(128 * 1024 * 1024))),
-            flush_interval_seconds=float(os.getenv("BATCH_FLUSH_INTERVAL_SECONDS", "3600")),
-            gc_max_age_seconds=int(os.getenv("GC_MAX_AGE_SECONDS", "86400")),
+            max_buffer_size_bytes=parse_size_bytes(require_env("BATCH_BUFFER_SIZE_BYTES")),
+            flush_interval_seconds=require_env_float("BATCH_FLUSH_INTERVAL_SECONDS", minimum=1.0),
+            gc_max_age_seconds=require_env_int("GC_MAX_AGE_SECONDS", minimum=0),
         )
         cfg.storage.apply_args(args, bucket_arg="bucket", prefix_arg="prefix")
         _apply_cli_overrides(
@@ -468,8 +459,12 @@ class BatchSilverConfig:
     partition_fact_by_date: bool = False
     lock_file_path: Path = field(default_factory=lambda: Path("data/delta/.silver_job.lock"))
 
-    # Đồng bộ Delta local lên MinIO S3
-    push_to_minio: bool = False
+    # Execution & staging chunk size
+    engine: str = "spark"
+    parse_chunk_rows: int = 5000
+
+    # Đồng bộ Delta local lên MinIO S3 (mặc định bật đẩy ngay khi chạy xong)
+    push_to_minio: bool = True
     minio_silver_bucket: str = "silver"
     minio_quality_bucket: str = "quality"
     minio_demo_silver_bucket: str = "silver-demo"
@@ -477,6 +472,7 @@ class BatchSilverConfig:
     push_include_quality: bool = True
     push_force: bool = False
     reprocess_all: bool = False
+    vacuum_retention_hours: int = 24
 
     def __init__(
         self,
@@ -488,7 +484,7 @@ class BatchSilverConfig:
         future_event_threshold_seconds: int = 300,
         partition_fact_by_date: bool = False,
         lock_file_path: Path | str = Path("data/delta/.silver_job.lock"),
-        push_to_minio: bool = False,
+        push_to_minio: bool = True,
         minio_silver_bucket: str = "silver",
         minio_quality_bucket: str = "quality",
         minio_demo_silver_bucket: str = "silver-demo",
@@ -496,6 +492,9 @@ class BatchSilverConfig:
         push_include_quality: bool = True,
         push_force: bool = False,
         reprocess_all: bool = False,
+        vacuum_retention_hours: int = 24,
+        engine: str = "spark",
+        parse_chunk_rows: int = 5000,
         *,
         minio_endpoint: str | None = None,
         minio_access_key: str | None = None,
@@ -520,6 +519,13 @@ class BatchSilverConfig:
         self.push_include_quality = push_include_quality
         self.push_force = push_force
         self.reprocess_all = reprocess_all
+        self.vacuum_retention_hours = max(0, int(vacuum_retention_hours))
+
+        norm_engine = str(engine or "spark").strip().lower()
+        if norm_engine not in ("spark", "legacy"):
+            raise ValueError(f"BATCH_ENGINE must be 'spark' or 'legacy', got {engine!r}")
+        self.engine = norm_engine
+        self.parse_chunk_rows = max(100, int(parse_chunk_rows))
 
         if minio_endpoint is not None:
             ep, sec = sanitize_minio_endpoint(minio_endpoint, minio_secure)
@@ -588,23 +594,29 @@ class BatchSilverConfig:
     @classmethod
     def from_env_and_args(cls, args: argparse.Namespace | None = None) -> "BatchSilverConfig":
         load_env()
+        engine_val = require_env("BATCH_ENGINE").lower()
+        if engine_val not in ("spark", "legacy"):
+            raise ValueError(f"BATCH_ENGINE must be 'spark' or 'legacy', got {engine_val!r}")
         cfg = cls(
-            pipeline_version=os.getenv("SILVER_PIPELINE_VERSION", "1.0.0"),
+            pipeline_version=require_env("SILVER_PIPELINE_VERSION"),
             storage=MinioConfig.from_env(),
-            silver_base_path=os.getenv("SILVER_BASE_PATH", "data/delta/silver"),
-            quality_base_path=os.getenv("QUALITY_BASE_PATH", "data/delta/quality"),
-            demo_silver_base_path=os.getenv("DEMO_SILVER_BASE_PATH", "data/delta/silver_demo"),
-            future_event_threshold_seconds=int(os.getenv("SILVER_FUTURE_THRESHOLD_SECONDS", "300")),
-            partition_fact_by_date=_env_bool("SILVER_PARTITION_BY_DATE", False),
-            lock_file_path=Path(os.getenv("SILVER_LOCK_FILE", "data/delta/.silver_job.lock")),
-            push_to_minio=_env_bool("SILVER_PUSH_MINIO", False),
-            minio_silver_bucket=os.getenv("MINIO_SILVER_BUCKET", "silver"),
-            minio_quality_bucket=os.getenv("MINIO_QUALITY_BUCKET", "quality"),
-            minio_demo_silver_bucket=os.getenv("MINIO_DEMO_SILVER_BUCKET", "silver-demo"),
-            minio_silver_prefix=os.getenv("MINIO_SILVER_PREFIX", "").strip("/"),
-            push_include_quality=_env_bool("SILVER_PUSH_INCLUDE_QUALITY", True),
-            push_force=_env_bool("SILVER_PUSH_FORCE", False),
-            reprocess_all=_env_bool("SILVER_REPROCESS_ALL", False),
+            silver_base_path=require_env("SILVER_BASE_PATH"),
+            quality_base_path=require_env("QUALITY_BASE_PATH"),
+            demo_silver_base_path=require_env("DEMO_SILVER_BASE_PATH"),
+            future_event_threshold_seconds=require_env_int("SILVER_FUTURE_THRESHOLD_SECONDS", minimum=0),
+            partition_fact_by_date=require_env_bool("SILVER_PARTITION_BY_DATE"),
+            lock_file_path=Path(require_env("SILVER_LOCK_FILE")),
+            push_to_minio=require_env_bool("SILVER_PUSH_MINIO"),
+            minio_silver_bucket=require_env("MINIO_SILVER_BUCKET"),
+            minio_quality_bucket=require_env("MINIO_QUALITY_BUCKET"),
+            minio_demo_silver_bucket=require_env("MINIO_DEMO_SILVER_BUCKET"),
+            minio_silver_prefix=require_env("MINIO_SILVER_PREFIX", allow_empty=True).strip("/"),
+            push_include_quality=require_env_bool("SILVER_PUSH_INCLUDE_QUALITY"),
+            push_force=require_env_bool("SILVER_PUSH_FORCE"),
+            reprocess_all=require_env_bool("SILVER_REPROCESS_ALL"),
+            vacuum_retention_hours=require_env_int("SILVER_VACUUM_RETENTION_HOURS", minimum=0),
+            engine=engine_val,
+            parse_chunk_rows=require_env_int("SILVER_PARSE_CHUNK_ROWS", minimum=100),
         )
         cfg.storage.apply_args(args, bucket_arg="bronze_bucket", prefix_arg="bronze_prefix")
         _apply_cli_overrides(
@@ -620,11 +632,21 @@ class BatchSilverConfig:
                 "minio_quality_bucket": ("minio_quality_bucket", None),
                 "minio_demo_silver_bucket": ("minio_demo_silver_bucket", None),
                 "minio_silver_prefix": ("minio_silver_prefix", lambda val: str(val).strip("/")),
+                "retention_hours": ("vacuum_retention_hours", lambda val: max(0, int(val))),
+                "engine": (
+                    "engine",
+                    lambda val: (
+                        str(val).strip().lower()
+                        if str(val).strip().lower() in ("spark", "legacy")
+                        else (_ for _ in ()).throw(ValueError(f"Unsupported engine: {val!r}"))
+                    ),
+                ),
+                "parse_chunk_rows": ("parse_chunk_rows", lambda val: max(100, int(val))),
             },
         )
         if args is not None:
-            if getattr(args, "push_minio", None) is True:
-                cfg.push_to_minio = True
+            if getattr(args, "push_minio", None) is not None:
+                cfg.push_to_minio = bool(args.push_minio)
             if getattr(args, "silver_only", None) is True:
                 cfg.push_include_quality = False
             if getattr(args, "force", None) is True:
@@ -632,3 +654,93 @@ class BatchSilverConfig:
             if getattr(args, "reprocess_all", None) is True:
                 cfg.reprocess_all = True
         return cfg
+
+
+# ==============================================================================
+# 6. Batch Spark (Silver & Gold) & Gold ALS Configuration (100% từ .env)
+# ==============================================================================
+ALS_PIPELINE_VERSION = 1
+USER_RECOMMENDATIONS_TABLE = "user_recommendations"
+DEFAULT_LEGACY_KNN_PREFIX = "recommendations"
+RECOMMENDATION_TABLES = (USER_RECOMMENDATIONS_TABLE,)
+
+
+@dataclass(frozen=True)
+class BatchSparkConfig:
+    """Cấu hình Apache Spark, Delta Lake và S3A đọc nghiêm ngặt từ .env (không fallback)."""
+
+    master: str
+    driver_memory: str
+    max_result_size: str
+    extra_java_options: str
+    memory_fraction: float
+    memory_storage_fraction: float
+    shuffle_partitions: int
+    max_partition_bytes: str
+    broadcast_threshold: str
+    delta_snapshot_partitions: int
+    vacuum_parallelism: int
+    s3a_connection_max: int
+    s3a_threads_max: int
+    s3a_readahead_range: str
+    s3a_fast_upload_buffer: str
+
+    @classmethod
+    def from_env(cls) -> "BatchSparkConfig":
+        load_env()
+        return cls(
+            master=require_env("BATCH_SPARK_MASTER"),
+            driver_memory=require_env("BATCH_SPARK_DRIVER_MEMORY"),
+            max_result_size=require_env("BATCH_SPARK_MAX_RESULT_SIZE"),
+            extra_java_options=require_env("BATCH_SPARK_EXTRA_JAVA_OPTIONS"),
+            memory_fraction=require_env_float("BATCH_SPARK_MEMORY_FRACTION", minimum=0.1, maximum=0.9),
+            memory_storage_fraction=require_env_float("BATCH_SPARK_MEMORY_STORAGE_FRACTION", minimum=0.05, maximum=0.8),
+            shuffle_partitions=require_env_int("BATCH_SPARK_SHUFFLE_PARTITIONS", minimum=1),
+            max_partition_bytes=require_env("BATCH_SPARK_MAX_PARTITION_BYTES"),
+            broadcast_threshold=require_env("BATCH_SPARK_BROADCAST_THRESHOLD"),
+            delta_snapshot_partitions=require_env_int("BATCH_SPARK_DELTA_SNAPSHOT_PARTITIONS", minimum=1),
+            vacuum_parallelism=require_env_int("BATCH_SPARK_VACUUM_PARALLELISM", minimum=1),
+            s3a_connection_max=require_env_int("BATCH_S3A_CONNECTION_MAX", minimum=1),
+            s3a_threads_max=require_env_int("BATCH_S3A_THREADS_MAX", minimum=1),
+            s3a_readahead_range=require_env("BATCH_S3A_READAHEAD_RANGE"),
+            s3a_fast_upload_buffer=require_env("BATCH_S3A_FAST_UPLOAD_BUFFER"),
+        )
+
+
+@dataclass(frozen=True)
+class AlsConfig:
+    """Siêu tham số Spark ALS (7 ngày), trọng số xu hướng và cấu hình Top-20."""
+
+    lookback_days: int = 7
+    half_life_days: float = 3.0
+    alpha_love: float = 0.50
+    rank: int = 24
+    max_iter: int = 10
+    reg_param: float = 0.1
+    alpha: float = 10.0
+    num_blocks: int = 8
+    top_n: int = 20
+    trending_limit: int = 100
+    score_round_decimals: int = 4
+    include_dim_user_cold_start: bool = True
+
+    @classmethod
+    def from_env(cls) -> "AlsConfig":
+        load_env()
+        return cls(
+            lookback_days=require_env_int("GOLD_ALS_LOOKBACK_DAYS", minimum=1),
+            half_life_days=require_env_float("GOLD_ALS_HALF_LIFE_DAYS", minimum=0.1),
+            alpha_love=require_env_float("GOLD_ALS_ALPHA_LOVE", minimum=0.0),
+            rank=require_env_int("GOLD_ALS_RANK", minimum=2),
+            max_iter=require_env_int("GOLD_ALS_MAX_ITER", minimum=1),
+            reg_param=require_env_float("GOLD_ALS_REG_PARAM", minimum=0.0),
+            alpha=require_env_float("GOLD_ALS_ALPHA", minimum=0.0),
+            num_blocks=require_env_int("GOLD_ALS_NUM_BLOCKS", minimum=1),
+            top_n=require_env_int("GOLD_ALS_TOP_N", minimum=1),
+            trending_limit=require_env_int("GOLD_ALS_TRENDING_LIMIT", minimum=20),
+            score_round_decimals=require_env_int("GOLD_ALS_SCORE_ROUND_DECIMALS", minimum=1),
+            include_dim_user_cold_start=require_env_bool("GOLD_ALS_INCLUDE_DIM_USER"),
+        )
+
+    def to_metadata_dict(self) -> dict[str, object]:
+        return asdict(self)

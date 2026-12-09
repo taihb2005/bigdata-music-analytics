@@ -70,10 +70,14 @@ def train_model(
     trained_at = int(time.time())
     result: list[dict[str, Any]] = []
     for user_index, user_id in enumerate(interactions.user_ids):
+        history = interactions.matrix[user_index]
+        limit = min(top_n, interactions.num_items - history.nnz)
+        if limit <= 0:
+            continue
         ids, scores = model.recommend(
             user_index,
-            interactions.matrix[user_index],
-            N=top_n,
+            history,
+            N=limit,
             filter_already_liked_items=True,
         )
         for rank, (item_index, score) in enumerate(zip(ids, scores), start=1):

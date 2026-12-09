@@ -189,8 +189,7 @@ def build_interaction_matrix_from_arrow(table, *, min_play_count: int = 1, weigh
     users = pc.utf8_trim_whitespace(pc.cast(table["user_id"], pa.string()))
     items = pc.utf8_trim_whitespace(pc.cast(table["track_id"], pa.string()))
     pairs = pa.table({"u": users, "i": items})
-    valid = pc.and_(pc.greater(pc.fill_null(pc.utf8_length(users), 0), 0),
-                    pc.greater(pc.fill_null(pc.utf8_length(items), 0), 0))
+    valid = pc.and_kleene(pc.not_equal(users, ""), pc.not_equal(items, ""))
     grouped = pairs.filter(valid).group_by(["u", "i"]).aggregate([("u", "count")])
     grouped = grouped.filter(pc.greater_equal(grouped["u_count"], min_play_count))
 
@@ -213,6 +212,9 @@ def track_metadata_from_arrow(table, track_ids: Iterable[str]) -> dict[str, dict
     wanted = pa.array(sorted(set(track_ids)), pa.string())
     if not len(wanted):
         return {}
+    # Match the keys used by build_interaction_matrix_from_arrow for older Silver rows.
+    track_column = table.schema.get_field_index("track_id")
+    table = table.set_column(track_column, "track_id", pc.utf8_trim_whitespace(pc.cast(table["track_id"], pa.string())))
     subset = table.filter(pc.is_in(table["track_id"], value_set=wanted)).sort_by("listened_at")
     names = ["track_name", "artist_name", "album_name", "artist_id"]
     latest = subset.group_by("track_id", use_threads=False).aggregate([(name, "last") for name in names])

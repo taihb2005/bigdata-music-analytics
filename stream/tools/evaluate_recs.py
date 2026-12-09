@@ -47,9 +47,11 @@ if str(PROJECT_ROOT) not in sys.path:
 from stream.common.bronze_event import adapt_event  # noqa: E402
 from stream.processing.realtime_store import analytics_values  # noqa: E402
 from stream.processing.recommend_store import (  # noqa: E402
+    POP_BUCKET,
     SESSION_MAX,
     item_ids,
     recommend,
+    refresh_popular,
     session_key,
     update_recommendation_state,
 )
@@ -161,6 +163,8 @@ def evaluate(client, rows: list[dict[str, str]], train_ratio: float = 0.8, k: in
     long_name = f"{long_k}_{horizon_days:g}d"
     for values in rows[:split]:
         update_recommendation_state(client, values)
+    refresh_popular(client, min_interval=0)
+    pop_hour = None
     models = train_model_scores(client, rows[:split]) if with_models else None
     test = rows[split:]
     # Lấy mẫu đều trong phần test để giới hạn số lần chấm, nhưng VẪN nạp mọi lượt nghe.
@@ -176,6 +180,11 @@ def evaluate(client, rows: list[dict[str, str]], train_ratio: float = 0.8, k: in
             factor_scores=weights.get("factor_scores"), apply_penalties=False)["items"]]
 
     for index, values in enumerate(test):
+        # Như Spark: bảng thịnh hành tính lại theo dữ liệu đã nạp (ở đây mỗi khi sang giờ mới).
+        hour = int(values["played_epoch"]) // POP_BUCKET
+        if hour != pop_hour:
+            refresh_popular(client, min_interval=0)
+            pop_hour = hour
         if index % step == 0 and evaluated < max_evals:
             username = values["username"]
             target = item_ids(values)[0]

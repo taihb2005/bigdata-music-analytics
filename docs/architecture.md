@@ -27,7 +27,7 @@ flowchart LR
     LF[Last.fm API]
 
     subgraph ING[Ingestion - nhóm batch]
-        BEAT[Celery Beat<br/>phút 0 mỗi giờ] --> WK[Celery Worker<br/>lấy scrobble + metadata<br/>chuẩn hóa, kiểm tra schema]
+        BEAT[Airflow<br/>phút 0 mỗi giờ] --> WK[Airflow ingestion task<br/>lấy scrobble + metadata<br/>chuẩn hóa, kiểm tra schema]
     end
 
     LF --> WK
@@ -64,7 +64,7 @@ Nét đứt là phần chưa làm hoặc phải sửa.
 
 | Thành phần | Nhóm | Code (trên `main`) | Trạng thái |
 |---|---|---|---|
-| Producer: Celery Beat + Worker | batch | `batch/bronze/producer/`, `batch/scheduler/` | **Có.** Mỗi giờ lấy trọn giờ trước của từng user. |
+| Producer: Airflow | batch | `batch/bronze/producer/`, `airflow/dags/` | **Có.** Mỗi giờ lấy trọn giờ trước của từng user. |
 | Kafka | chung | `docker/kafka.yml` | **Có.** Một broker cho cả project. |
 | Consumer Kafka → MinIO Bronze | batch | `batch/bronze/consumer/`, `batch/datalake/` | **Có.** Mục 2, bước 4. |
 | Silver | batch | `batch/silver/` | **Có.** Bronze → Silver trên Delta Lake. |
@@ -78,7 +78,7 @@ Nét đứt là phần chưa làm hoặc phải sửa.
 
 ## 2. Luồng dữ liệu
 
-1. **Lập lịch.** Celery Beat chạy ở phút 0 mỗi giờ, tạo cho mỗi user trong `LASTFM_USERS` một task kèm `trigger_time` (Unix giây, UTC). Worker nhận task trễ hay phải chạy lại thì vẫn dùng đúng mốc này.
+1. **Lập lịch.** DAG `music_batch_hourly` chạy ở phút 0 mỗi giờ và chia người dùng thành các shard dùng chung `trigger_time` (Unix giây, UTC).
 2. **Lấy dữ liệu.** Worker gọi `user.getRecentTracks` cho cửa sổ `[trigger_time − 3600, trigger_time)`. Với mỗi scrobble, worker gọi thêm `track.getInfo`, `artist.getInfo`, `album.getInfo`, rồi gộp thành **một event** và kiểm tra theo JSON Schema (`batch/bronze/producer/schema.py`).
 3. **Ghi Kafka.**
    - Event hợp lệ vào topic `events.bronze.lastfm`. Event lỗi vào `events.bronze.dead-letter`, kèm lý do.
@@ -90,7 +90,7 @@ Nét đứt là phần chưa làm hoặc phải sửa.
    - Upload lên MinIO dưới dạng `.tmp`, rồi copy sang tên chính thức và xóa `.tmp`. **Chỉ sau đó** mới commit offset. Đây là at-least-once: có thể có bản ghi trùng, nên tầng Silver phải khử trùng theo `event_id`.
    - Đường dẫn object: `bronze/events/events_p{partition}_{offset_đầu}_{offset_cuối}_{unix_giây}.jsonl.gz`.
    - Message sai schema bị đưa vào DLQ. File `.tmp` bị bỏ dở quá 24 giờ thì tự dọn.
-5. Celery chạy tác vụ Silver ở phút 30 và ghi Delta bằng delta-rs. Worker Gold kiểm tra phiên bản Silver mỗi 900 giây và dùng Spark SQL xuất Parquet (mục 4.1).
+5. Sau khi ghi Bronze, Airflow chạy tác vụ Silver để ghi Delta rồi cập nhật các bảng thống kê Gold bằng Spark SQL (mục 4.1).
 6. **Speed** (`stream/`):
    - Spark Structured Streaming đọc **cùng topic** với nhóm batch, cộng thêm `events.demo.lastfm`. Offset do checkpoint riêng quản lý (`spark-speed-layer-v6`), cứ 10 giây một micro-batch.
    - Username lấy từ `user_profile.name`. Thời lượng bài và tag lấy thẳng từ message, không gọi Last.fm.
@@ -159,7 +159,7 @@ Consumer batch (`batch/bronze/consumer/dlq.py`) hiện chỉ kiểm tra lỏng: 
 
 ### 3.4. Thời gian
 
-- Mọi timestamp lưu ở dạng **Unix giây UTC**. Celery cũng đã đặt `timezone="UTC"`.
+- Mọi timestamp lưu ở dạng **Unix giây UTC**. DAG batch theo giờ dùng múi giờ UTC.
 - `listened_date`, `hour` tính theo **UTC**. `dow` theo ISO: 1 = Thứ hai … 7 = Chủ nhật.
 - Muốn hiển thị theo giờ Việt Nam thì chuyển ở tầng hiển thị, không chuyển trong dữ liệu.
 
@@ -192,7 +192,7 @@ Hàm ánh xạ là `to_fact_listen` trong `stream/common/fact_listen.py`, đã l
 
 Silver dùng delta-rs để ghi bảng Delta vào `SILVER_BASE_PATH` và `QUALITY_BASE_PATH`. Bảng `processed_files` theo dõi `(pipeline_version, source_uri, object_version)` để bỏ qua file đã hoàn tất.
 
-Gold dùng Spark SQL đọc một phiên bản Delta cố định, xuất 5 bảng phân bố giờ/thứ/loại ngày và 7 bảng thể loại lên MinIO, mặc định `gold/batch_analysis/<run_id>/`. Manifest v4 được ghi sau cùng; API đọc cả các run v2/v3 cũ. Gold chạy mỗi `GOLD_INTERVAL_SECONDS` (mặc định 900), bỏ qua nếu phiên bản Silver chưa đổi.
+Gold dùng Spark SQL đọc một phiên bản Delta cố định, xuất 5 bảng phân bố giờ/thứ/loại ngày và 7 bảng thể loại lên MinIO, mặc định `gold/batch_analysis/<run_id>/`. Manifest v4 được ghi sau cùng; API đọc cả các run v2/v3 cũ. Gold chạy sau Silver trong DAG batch theo giờ, bỏ qua nếu phiên bản Silver chưa đổi.
 
 Worker Gold chạy Spark 3.5.6 với Delta 3.3.3, mặc định `local[2]`. [Hướng dẫn chạy Gold với Spark](spark_batch.md)
 
@@ -200,7 +200,7 @@ Worker Gold chạy Spark 3.5.6 với Delta 3.3.3, mặc định `local[2]`. [Hư
 
 | Dữ liệu | Nơi lưu | Thời gian giữ |
 |---|---|---|
-| Thống kê user theo ngày: lượt nghe, thời lượng, top bài/nghệ sĩ/album | Redis `analytics:v2:*` theo `listened_date` | 30 ngày |
+| Thống kê user theo ngày: lượt nghe, lượt yêu thích, thời lượng (chỉ summary; không giữ top bài/nghệ sĩ/album theo ngày vì không ai đọc, phân tích theo ngày là việc của batch) | Redis `analytics:v2:user:<u>:day:<ngày>:summary` theo `listened_date`, sao sang HBase `music_user_metrics_realtime` | 30 ngày |
 | Thống kê cộng dồn của user | Redis | 90 ngày từ lần nghe cuối (`USER_TTL_DAYS`), nên thực chất là "gần đây". `GET /users/<u>/analytics` trả kèm `scope` (`label` = "gần đây", `since` = lượt nghe sớm nhất còn giữ, `until`, `retention_days`, `description`); dashboard hiển thị theo `scope`, không trình bày như số liệu dài hạn. |
 | Danh sách lượt nghe gần nhất | Redis | giới hạn theo số lượng |
 | Top-K toàn cục 5 phút → 24 giờ | Redis | theo cửa sổ |
@@ -231,13 +231,13 @@ Hai layer trả lời hai nhóm câu hỏi khác nhau, nên **không ghép số*
 | # | Vấn đề | Đề xuất |
 |---|---|---|
 | 1 | ~~**Vẫn có hai producer.**~~ **Đã xử lý:** `scrobble-producer` chuyển sang profile `legacy`, và Spark đã đọc `events.bronze.lastfm`. | Không bật profile `legacy` cùng lúc với producer batch. |
-| 2 | ~~**Redis dùng chung db 0.**~~ **Đã xử lý:** speed dùng Redis riêng `redis-speed` (cổng host 6380), `redis` chỉ còn cho Celery. Trước đó: sau khi gộp compose chỉ còn một Redis. Celery dùng db 0 (broker) và db 1 (kết quả). Speed cũng dùng `redis://redis:6379/0`, với `maxmemory 512mb` + `noeviction`. Hàng đợi Celery và realtime view cùng nằm trong db 0, cùng chịu một giới hạn bộ nhớ. | Đổi speed sang db 2, hoặc tách hai instance Redis (một cho Celery, một cho realtime view). Tôi khuyên tách hai instance: Redis đầy thì speed báo lỗi ghi, nhưng Celery không bị kẹt theo. |
-| 3 | **Độ trễ của speed 1–2 giờ.** **Chốt cho đợt báo cáo:** giữ producer theo giờ; demo thời gian thực bằng replay các lần chạy thật của producer (`replay-real`, dữ liệu trong `data/producer/runs/`, thời điểm dời về hiện tại). Producer chỉ lấy trọn giờ trước nó, nên một lượt nghe lúc 07:05 phải đến khoảng 08:00 mới vào Kafka; speed tự xử lý trong khoảng 10 giây. | Báo cáo ghi rõ: độ trễ xử lý của speed ~10 giây, độ trễ đầu-cuối do chu kỳ một giờ của producer, demo dùng replay dữ liệu thật. Sau báo cáo: rút cửa sổ producer xuống khoảng 5 phút (`batch/bronze/producer/window.py`, lịch trong `batch/scheduler/celery_app.py`), tính cùng vấn đề 5. |
+| 2 | Speed dùng Redis riêng `redis-speed` (cổng host 6380). Airflow dùng `redis` làm broker. | Hai dịch vụ có giới hạn bộ nhớ riêng. |
+| 3 | **Độ trễ của speed 1–2 giờ.** **Chốt cho đợt báo cáo:** giữ producer theo giờ; demo thời gian thực bằng replay các lần chạy thật của producer (`replay-real`, dữ liệu trong `data/producer/runs/`, thời điểm dời về hiện tại). Producer chỉ lấy trọn giờ trước nó, nên một lượt nghe lúc 07:05 phải đến khoảng 08:00 mới vào Kafka; speed tự xử lý trong khoảng 10 giây. | Báo cáo ghi rõ: độ trễ xử lý của speed ~10 giây, độ trễ đầu-cuối do chu kỳ một giờ của producer, demo dùng replay dữ liệu thật. Sau báo cáo: rút cửa sổ producer xuống khoảng 5 phút (`batch/bronze/producer/window.py`, lịch trong `airflow/dags/music_batch_hourly.py`), tính cùng vấn đề 5. |
 | 4 | **Scrobble đến muộn bị bỏ sót.** Last.fm nhận scrobble muộn (nghe offline, client gửi sau), mà cửa sổ đã đóng thì không bao giờ lấy lại. | Mỗi lần chạy lấy chồng lên cửa sổ trước (ví dụ thêm 1 giờ về trước). Trùng lặp thì khử bằng `event_id` ở cả hai layer. |
 | 5 | **Số request Last.fm.** Mỗi scrobble tốn khoảng 3 request metadata, kèm username, và cache chỉ sống trong một job. Với 406 user và 1 worker (`--concurrency=1`) ở mức 0,4 giây/request, một vòng có thể không xong trong một giờ. | Gọi metadata **không kèm username** (dùng chung giữa các user), cache giữa các job (Redis), mặc định không lưu `wiki`/`bio`/danh sách bài của album. Cần đo thực tế với đủ số user. |
 | 6 | **File Bronze nhỏ.** Compose đặt `BATCH_FLUSH_INTERVAL_SECONDS=60`. Lượng dữ liệu theo giờ ít, nên mỗi phút một file chỉ vài KB, trái với mục tiêu 128–256 MB trong `docs/batch_pipeline.md`. | Để mặc định 1800 giây hoặc lâu hơn khi chạy thật. Dùng 60 giây chỉ cho demo. |
 | 7 | **Cấu hình chưa ghim, cổng mở rộng:** Kafka `apache/kafka:latest`, MinIO dùng image cá nhân `taihb2005/minio:1.0.0` với mật khẩu mặc định ghi sẵn trong compose. Kafka (9092), MinIO (9000, 9001) và Redis (6379) mở ra mọi địa chỉ của máy, trong khi Kafka không có xác thực. Kafka cũng không còn giới hạn bộ nhớ như bản cũ của speed. | Ghim phiên bản Kafka (bản cũ của speed dùng `3.8.0`). Dùng image chính thức `minio/minio`. Bắt buộc đặt mật khẩu trong `.env`. Đổi cổng về `127.0.0.1:...` và đặt lại `mem_limit` cho Kafka. |
-| 8 | **Gợi ý bài hát (ALS, BPR).** **Đã chốt:** batch train ALS/BPR và gợi ý theo giờ/ngày/tuần; speed gợi ý theo bài user vừa nghe. **Speed đã có** đồ thị "nghe cùng nhau" cập nhật mỗi micro-batch và `GET /users/<u>/recommendations` (`stream/processing/recommend_store.py`). | **Cần chốt với batch:** xuất item factors của BPR/ALS vào Gold (ví dụ `gold/recsys/<run>/item_factors.parquet`: `track_id`, `vector`, `model`, `trained_at`, kèm `_manifest.json`), dùng `track_id` chung. Speed cộng điểm mô hình vào cùng công thức (tham số `factor_scores`). |
+| 8 | **Gợi ý bài hát (ALS, BPR).** **Đã chốt:** batch train ALS/BPR và gợi ý theo giờ/ngày/tuần; speed gợi ý theo bài user vừa nghe. **Speed đã có** đồ thị "nghe cùng nhau" cập nhật mỗi micro-batch và `GET /users/<u>/recommendations` (`stream/processing/recommend_store.py`). | **Đã chốt (09/12):** hai bên tự làm. Batch giữ gợi ý dài hạn trong Gold (`gold/user_recommendations*`); **Cập nhật 09/12:** dùng chung model của batch: batch train ALS/BPR (Airflow) và xuất lên `gold/recommendation/`; speed kéo bản mới nhất về Redis bằng `stream/tools/pull_model_scores.py` (chỉ đọc MinIO) để rerank. `train_model_scores.py` giữ làm dự phòng. |
 
 ---
 

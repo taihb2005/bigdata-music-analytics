@@ -24,6 +24,11 @@ Demo bằng dữ liệu THẬT: --file trỏ vào thư mục data/producer/runs/
 Bài, nghệ sĩ, thời lượng, tag là thật; chỉ thời điểm được dời về hiện tại.
 
   python stream/producer/replay_scrobbles.py --file data/producer/runs --rate 5 --shift-to-now
+
+Demo trực tiếp (--live): lấy N phút cuối của log và gửi đúng nhịp lúc nghe, lúc nghe = lúc gửi, nên tab
+Thịnh hành 5 phút có dữ liệu ngay. 60 phút cuối của data/producer/runs ≈ 3.700 lượt, ~1 lượt/giây.
+
+  python stream/producer/replay_scrobbles.py --file data/producer/runs --live --last-minutes 60
 """
 from __future__ import annotations
 
@@ -128,6 +133,33 @@ def iter_events(path: Path, limit: int = 0) -> Iterator[dict]:
                 yield json.loads(line)
 
 
+def _uts(event: dict) -> int:
+    return int(event["scrobble_event"]["date"]["uts"])
+
+
+def last_minutes(events: list[dict], minutes: float) -> list[dict]:
+    """Giữ các event trong `minutes` phút cuối của log (tính theo lúc nghe), xếp theo lúc nghe."""
+    events = sorted(events, key=_uts)
+    if not events or minutes <= 0:
+        return events
+    cutoff = _uts(events[-1]) - minutes * 60
+    return [event for event in events if _uts(event) > cutoff]
+
+
+def live_schedule(events: list[dict], start: float, speed: float = 1.0) -> Iterator[tuple[dict, int, float]]:
+    """Chế độ live: event đầu rơi vào `start`, các event sau giữ khoảng cách gốc (chia cho `speed`).
+
+    Trả về (event, offset_seconds để dời lúc nghe, thời điểm cần gửi). Gửi đúng lúc đó thì lúc nghe ≈ lúc
+    gửi, nên cửa sổ 5 phút/1 giờ có dữ liệu ngay và tăng dần như đang chạy thật.
+    """
+    if not events:
+        return
+    first = _uts(events[0])
+    for event in events:
+        send_at = start + (_uts(event) - first) / speed
+        yield event, int(send_at) - _uts(event), send_at
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--file", type=Path, default=PROJECT_ROOT / "dataset" / "sample" / "scrobbles.jsonl",
@@ -141,11 +173,72 @@ def parse_args() -> argparse.Namespace:
                         help="dời cả log để event cuối rơi vào hiện tại (tính lại event_id)")
     parser.add_argument("--source", default="replay",
                         help="giá trị trường source (mặc định replay: không gọi metadata); rỗng = giữ nguyên")
+    parser.add_argument("--live", action="store_true",
+                        help="gửi theo đúng nhịp lúc nghe, lúc nghe = lúc gửi (bỏ qua --rate, --shift-to-now)")
+    parser.add_argument("--last-minutes", type=float, default=0,
+                        help="chỉ phát lại N phút cuối của log (0 = tất cả)")
+    parser.add_argument("--speed", type=float, default=1.0, help="chế độ live: tua nhanh N lần (mặc định 1)")
+    parser.add_argument("--save", type=Path,
+                        help="ghi các event đã chọn (--last-minutes) ra file JSONL rồi thoát, không gửi Kafka")
     return parser.parse_args()
+
+
+def save_events(args) -> None:
+    events = last_minutes(list(iter_events(args.file, args.limit)), args.last_minutes)
+    args.save.parent.mkdir(parents=True, exist_ok=True)
+    with args.save.open("w", encoding="utf-8") as handle:
+        for event in events:
+            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+    print(f"Đã ghi {len(events)} event vào {args.save}")
+
+
+def _send_live(producer, args) -> int:
+    events = last_minutes(list(iter_events(args.file, args.limit)), args.last_minutes)
+    if not events:
+        print("Không có event để phát lại")
+        return 0
+    span = (_uts(events[-1]) - _uts(events[0])) / max(args.speed, 1e-9)
+    print(f"Live: {len(events)} event, kéo dài ~{span / 60:.0f} phút (x{args.speed:g}). Ctrl+C để dừng.", flush=True)
+    sent = 0
+    for event, offset, send_at in live_schedule(events, time.time(), max(args.speed, 1e-9)):
+        delay = send_at - time.time()
+        if delay > 0:
+            time.sleep(delay)
+        prepared = prepare_event(event, offset, args.source or None)
+        prepared["ingested_at"] = datetime.now(timezone.utc).isoformat()
+        producer.send(args.topic, key=event_username(event), value=prepared)
+        sent += 1
+        if sent % 100 == 0:
+            print(f"đã gửi {sent}/{len(events)} event", flush=True)
+    return sent
 
 
 def main() -> None:
     args = parse_args()
+    if args.save:
+        save_events(args)
+        return
+    if args.live:
+        from kafka import KafkaProducer
+
+        producer = KafkaProducer(
+            bootstrap_servers=[item.strip() for item in args.bootstrap_servers.split(",")],
+            acks="all", linger_ms=20,
+            key_serializer=lambda value: value.encode("utf-8"),
+            value_serializer=lambda value: json.dumps(value, ensure_ascii=False).encode("utf-8"),
+        )
+        try:
+            sent = _send_live(producer, args)
+            producer.flush(timeout=60)
+            print(f"Xong: {sent} event")
+        except KeyboardInterrupt:
+            print("Đã dừng.")
+        finally:
+            try:
+                producer.close(timeout=10)
+            except KeyboardInterrupt:
+                pass
+        return
     offset = shift_to_now_offset(args.file, limit=args.limit) if args.shift_to_now else 0
     if offset:
         print(f"Dời log {offset / 86400:.2f} ngày để event cuối rơi vào hiện tại")

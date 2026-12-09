@@ -91,3 +91,37 @@ def read_global(client, kind: str, window: str, k: int = 10, end_epoch: int | No
     items = read_global_top(client, kind, window, end, k)
     return {"kind": kind, "window": window, "end": end,
             "items": [{"name": member, "plays": plays} for member, plays in items]}
+
+
+def list_users(client, scan_count: int = 5000, batch: int = 500) -> list[dict[str, Any]]:
+    """Mọi user còn thống kê trong Redis, nhiều lượt nghe nhất trước, kèm cờ có điểm ALS/BPR.
+
+    Redis không có chỉ mục user riêng nên phải SCAN theo mẫu khóa summary: với vài triệu khóa mất cỡ chục
+    giây, vì vậy API gọi hàm này trong luồng nền và giữ kết quả (UserDirectory), không gọi theo từng request.
+    """
+    from stream.processing.model_scores import model_scores_key
+
+    prefix, suffix = f"{user_base('')}", ":summary"
+    # Mẫu này cũng khớp summary theo ngày (`<u>:day:<YYYY-MM-DD>:summary`): bỏ các khóa đó.
+    names = [name for key in client.scan_iter(match=f"{prefix}*{suffix}", count=scan_count)
+             if ":day:" not in (name := key[len(prefix):-len(suffix)])]
+    users = []
+    for start in range(0, len(names), batch):
+        chunk = names[start:start + batch]
+        pipe = client.pipeline(transaction=False)
+        for name in chunk:
+            pipe.hget(f"{prefix}{name}{suffix}", "play_count")
+            pipe.hget(f"{prefix}{name}{suffix}", "last_played_at")
+            pipe.exists(model_scores_key(name, "bpr"))
+            pipe.exists(model_scores_key(name, "als"))
+        values = pipe.execute()
+        for index, name in enumerate(chunk):
+            plays, last, bpr, als = values[index * 4:index * 4 + 4]
+            users.append({
+                "username": name,
+                "plays": int(plays or 0),
+                "last_played_at": last or None,
+                "models": [model for model, has in (("bpr", bpr), ("als", als)) if has],
+            })
+    users.sort(key=lambda user: (-user["plays"], user["username"]))
+    return users

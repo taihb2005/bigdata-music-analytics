@@ -209,8 +209,10 @@ def emulate_update_lua(r: FakeRedis, keys, args) -> int:
     plays = r.hincrby(keys[1], "play_count", 1)
     r.hincrby(keys[1], "loved_count", args[1])
     r.hincrby(keys[1], "listening_ms", args[2])
-    r.hset(keys[1], mapping={"last_event_id": args[3], "last_played_at": args[4], "last_track": args[5],
-                             "last_artist": args[6], "last_album": args[7], "updated_at": args[8]})
+    last = r.hget(keys[1], "last_played_at")
+    if not last or args[4] >= last:
+        r.hset(keys[1], mapping={"last_event_id": args[3], "last_played_at": args[4], "last_track": args[5],
+                                 "last_artist": args[6], "last_album": args[7], "updated_at": args[8]})
     first = r.hget(keys[1], "first_played_epoch")
     if (first is not None and int(args[15]) < int(first)) or (first is None and int(plays) == 1):
         r.hset(keys[1], mapping={"first_played_epoch": args[15], "first_played_at": args[4]})
@@ -218,19 +220,17 @@ def emulate_update_lua(r: FakeRedis, keys, args) -> int:
     r.zincrby(keys[3], 1, args[6])
     if args[7] != "":
         r.zincrby(keys[4], 1, args[12])
-    r.lpush(keys[5], args[9])
+    # Chèn theo played_at, mới nhất trước (như UPDATE_LUA).
+    items = r.lists.setdefault(keys[5], [])
+    index = next((i for i, item in enumerate(items) if json.loads(item).get("played_at", "") < args[4]), len(items))
+    items.insert(index, args[9])
     r.ltrim(keys[5], 0, int(args[10]) - 1)
     r.hincrby(keys[6], "play_count", 1)
     r.hincrby(keys[6], "loved_count", args[1])
     r.hincrby(keys[6], "listening_ms", args[2])
-    r.zincrby(keys[7], 1, args[11])
-    r.zincrby(keys[8], 1, args[6])
-    if args[7] != "":
-        r.zincrby(keys[9], 1, args[12])
     day_ttl = int(args[13])
     if day_ttl > 0:
-        for index in range(6, 10):
-            r.expire(keys[index], day_ttl)
+        r.expire(keys[6], day_ttl)
     user_ttl = int(args[14])
     if user_ttl > 0:
         for index in range(1, 6):

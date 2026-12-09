@@ -1,10 +1,10 @@
 # Luồng stream
 
-Speed layer đọc message của **producer batch** (Celery, `batch/producer/`), là nguồn dữ liệu duy nhất của project. Hợp đồng giữa hai nhóm (topic, schema, khóa, ánh xạ `fact_listen`): `docs/architecture.md`.
+Speed layer đọc message của **producer batch** (Airflow, `batch/bronze/producer/`), là nguồn dữ liệu duy nhất của project. Hợp đồng giữa hai nhóm (topic, schema, khóa, ánh xạ `fact_listen`): `docs/architecture.md`.
 
 ```mermaid
 flowchart TD
-    P[Producer batch<br/>Celery, mỗi giờ lấy trọn giờ trước] --> D[(Kafka events.bronze.lastfm<br/>key = username)]
+    P[Producer batch<br/>Airflow, mỗi giờ lấy trọn giờ trước] --> D[(Kafka events.bronze.lastfm<br/>key = username)]
     RP[Replay / dữ liệu giả<br/>replay_scrobbles] --> DM[(Kafka events.demo.lastfm)]
 
     D --> E[Spark Structured Streaming<br/>chỉ đọc Kafka, micro-batch 10 giây]

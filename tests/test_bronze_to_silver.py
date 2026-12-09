@@ -258,6 +258,7 @@ class TestPhase2BronzeToSilverAcceptance(unittest.TestCase):
             demo_silver_base_path=str(base / "silver_demo"),
             lock_file_path=base / ".lock",
             future_event_threshold_seconds=300,
+            engine="legacy",
         )
         return BronzeToSilverJob(config=cfg, storage=storage)
 
@@ -679,6 +680,7 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
             quality_base_path=str(root / "delta" / "quality"),
             demo_silver_base_path=str(root / "delta" / "silver_demo"),
             lock_file_path=root / "delta" / ".silver_job.lock",
+            engine="legacy",
         )
         job = BronzeToSilverJob(config=cfg, storage=storage)
         rep = job.run()
@@ -753,7 +755,7 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
             for key in target_storage.objects["custom-silver"]:
                 self.assertTrue(key.startswith("v1/delta/"))
 
-    def test_silver_job_run_with_push_to_minio_auto_syncs(self) -> None:
+    def test_silver_job_run_pushes_to_minio_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             storage = MockStorageClient()
             ev = make_sample_event(uts=1700000100, track_name="Auto Sync Song", source="lastfm")
@@ -766,8 +768,9 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
                 quality_base_path=str(root / "delta" / "quality"),
                 demo_silver_base_path=str(root / "delta" / "silver_demo"),
                 lock_file_path=root / "delta" / ".silver_job.lock",
-                push_to_minio=True,
+                engine="legacy",
             )
+            self.assertTrue(cfg.push_to_minio)
             report = BronzeToSilverJob(config=cfg, storage=storage).run()
             self.assertEqual(report.status, "succeeded")
             self.assertIsNotNone(report.minio_sync)
@@ -793,14 +796,38 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
                 "--force",
             ]
         )
-        cleaned_env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.startswith(("SILVER_PUSH_", "MINIO_SILVER_", "MINIO_QUALITY_", "MINIO_DEMO_SILVER_"))
+        args_no_push = parser.parse_args(["run", "--no-push-minio"])
+
+        base_env = {
+            "MINIO_ENDPOINT": "minio:9000",
+            "MINIO_SECURE": "false",
+            "MINIO_ACCESS_KEY": "minio",
+            "MINIO_SECRET_KEY": "minio123",
+            "MINIO_BUCKET": "bronze",
+            "MINIO_PREFIX": "events",
+            "BATCH_ENGINE": "spark",
+            "SILVER_PIPELINE_VERSION": "1.0.0",
+            "SILVER_BASE_PATH": "data/delta/silver",
+            "QUALITY_BASE_PATH": "data/delta/quality",
+            "DEMO_SILVER_BASE_PATH": "data/delta/silver_demo",
+            "SILVER_FUTURE_THRESHOLD_SECONDS": "300",
+            "SILVER_PARTITION_BY_DATE": "false",
+            "SILVER_LOCK_FILE": "data/delta/.silver_job.lock",
+            "SILVER_PUSH_MINIO": "true",
+            "MINIO_SILVER_BUCKET": "silver",
+            "MINIO_QUALITY_BUCKET": "quality",
+            "MINIO_DEMO_SILVER_BUCKET": "silver-demo",
+            "MINIO_SILVER_PREFIX": "",
+            "SILVER_PUSH_INCLUDE_QUALITY": "true",
+            "SILVER_PUSH_FORCE": "false",
+            "SILVER_REPROCESS_ALL": "false",
+            "SILVER_VACUUM_RETENTION_HOURS": "24",
+            "SILVER_PARSE_CHUNK_ROWS": "5000",
         }
-        with patch("batch.common.config.load_env"), patch.dict(os.environ, cleaned_env, clear=True):
+        with patch("batch.common.config.load_env"), patch.dict(os.environ, base_env, clear=True):
             cfg = BatchSilverConfig.from_env_and_args(args_run)
             default_cfg = BatchSilverConfig.from_env_and_args(parser.parse_args(["run"]))
+            no_push_cfg = BatchSilverConfig.from_env_and_args(args_no_push)
 
         self.assertTrue(cfg.push_to_minio)
         self.assertEqual(cfg.minio_silver_bucket, "custom-silver")
@@ -808,13 +835,129 @@ class TestPushLocalSilverToMinio(unittest.TestCase):
         self.assertFalse(cfg.push_include_quality)
         self.assertTrue(cfg.push_force)
 
-        self.assertFalse(default_cfg.push_to_minio)
+        self.assertTrue(default_cfg.push_to_minio)
         self.assertTrue(default_cfg.push_include_quality)
         self.assertFalse(default_cfg.push_force)
+        self.assertFalse(no_push_cfg.push_to_minio)
 
         args_push = parser.parse_args(["push-minio", "--force"])
         self.assertEqual(args_push.command, "push-minio")
         self.assertTrue(args_push.force)
+
+        args_spark = parser.parse_args(["run", "--engine", "spark", "--parse-chunk-rows", "2500"])
+        with patch("batch.common.config.load_env"), patch.dict(os.environ, base_env, clear=True):
+            spark_cfg = BatchSilverConfig.from_env_and_args(args_spark)
+        self.assertEqual(spark_cfg.engine, "spark")
+        self.assertEqual(spark_cfg.parse_chunk_rows, 2500)
+        self.assertEqual(default_cfg.engine, "spark")
+        self.assertEqual(default_cfg.parse_chunk_rows, 5000)
+
+        missing_env = {k: v for k, v in base_env.items() if k != "SILVER_PUSH_MINIO"}
+        with patch("batch.common.config.load_env"), patch.dict(os.environ, missing_env, clear=True):
+            with self.assertRaises(ValueError):
+                BatchSilverConfig.from_env_and_args(parser.parse_args(["run"]))
+
+
+class TestSilverVacuum(unittest.TestCase):
+    def test_vacuum_removes_unreferenced_files_older_than_24h_and_keeps_recent_and_active(self) -> None:
+        import os
+        import time
+
+        from batch.silver.delta_writer import DeltaLakeManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = MockStorageClient()
+            ev = make_sample_event(uts=1700000100, track_name="Vacuum Song", source="lastfm")
+            demo_ev = make_sample_event(uts=1700000200, track_name="Demo Vacuum Song", source="demo")
+            storage.upload_bytes("bronze", "events/events_p0_1_1_1700001000.jsonl.gz", compress_jsonl([ev, demo_ev]))
+
+            root = Path(tmp)
+            cfg = BatchSilverConfig(
+                pipeline_version="1.0.0",
+                silver_base_path=str(root / "delta" / "silver"),
+                quality_base_path=str(root / "delta" / "quality"),
+                demo_silver_base_path=str(root / "delta" / "silver_demo"),
+                lock_file_path=root / "delta" / ".silver_job.lock",
+                engine="legacy",
+            )
+            report = BronzeToSilverJob(config=cfg, storage=storage).run()
+            self.assertEqual(report.status, "succeeded")
+
+            fact_dir = Path(cfg.silver_base_path) / "fact_listen"
+            demo_fact_dir = Path(cfg.demo_silver_base_path) / "fact_listen"
+            now = time.time()
+
+            old_orphan = fact_dir / "old_unreferenced.parquet"
+            old_orphan.write_bytes(b"old-orphan")
+            os.utime(old_orphan, (now - 25 * 3600, now - 25 * 3600))
+
+            recent_orphan = fact_dir / "recent_unreferenced.parquet"
+            recent_orphan.write_bytes(b"recent-orphan")
+            os.utime(recent_orphan, (now - 2 * 3600, now - 2 * 3600))
+
+            demo_old_orphan = demo_fact_dir / "demo_old_unreferenced.parquet"
+            demo_old_orphan.write_bytes(b"demo-old-orphan")
+            os.utime(demo_old_orphan, (now - 26 * 3600, now - 26 * 3600))
+
+            manager = DeltaLakeManager(cfg)
+            dry_report = manager.vacuum_silver_tables(retention_hours=24, dry_run=True)
+            self.assertEqual(dry_report["retention_hours"], 24)
+            self.assertTrue(dry_report["dry_run"])
+            self.assertIn("old_unreferenced.parquet", dry_report["tables"]["fact_listen"])
+            self.assertIn("demo_old_unreferenced.parquet", dry_report["tables"]["demo/fact_listen"])
+            self.assertTrue(old_orphan.exists())
+            self.assertTrue(demo_old_orphan.exists())
+
+            real_report = manager.vacuum_silver_tables(retention_hours=24, dry_run=False)
+            self.assertFalse(real_report["dry_run"])
+            self.assertGreaterEqual(real_report["total_deleted_files"], 2)
+            self.assertFalse(old_orphan.exists())
+            self.assertFalse(demo_old_orphan.exists())
+            self.assertTrue(recent_orphan.exists())
+            self.assertEqual(len(manager.read_rows("fact_listen")), 1)
+            self.assertEqual(len(manager.read_rows("fact_listen", is_demo=True)), 1)
+
+    def test_vacuum_fast_skips_recent_tables_without_creating_empty_demo_dirs(self) -> None:
+        from unittest.mock import patch
+
+        from batch.silver.delta_writer import DeltaLakeManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = MockStorageClient()
+            ev = make_sample_event(uts=1700000100, track_name="Fresh Song", source="lastfm")
+            storage.upload_bytes("bronze", "events/events_p0_1_1_1700001000.jsonl.gz", compress_jsonl([ev]))
+
+            root = Path(tmp)
+            demo_root = root / "delta" / "silver_demo"
+            cfg = BatchSilverConfig(
+                pipeline_version="1.0.0",
+                silver_base_path=str(root / "delta" / "silver"),
+                quality_base_path=str(root / "delta" / "quality"),
+                demo_silver_base_path=str(demo_root),
+                lock_file_path=root / "delta" / ".silver_job.lock",
+                engine="legacy",
+            )
+            rep = BronzeToSilverJob(config=cfg, storage=storage).run()
+            self.assertEqual(rep.status, "succeeded")
+            self.assertFalse(demo_root.exists())
+
+            manager = DeltaLakeManager(cfg)
+            with patch("batch.silver.delta_writer.DeltaTable") as dt_mock:
+                vacuum_rep = manager.vacuum_silver_tables(retention_hours=24, dry_run=False)
+
+            dt_mock.assert_not_called()
+            dt_mock.is_deltatable.assert_not_called()
+            self.assertEqual(vacuum_rep["total_deleted_files"], 0)
+            self.assertFalse(demo_root.exists())
+
+    def test_cli_parser_supports_vacuum_command(self) -> None:
+        parser = build_parser()
+        args_vacuum = parser.parse_args(["vacuum", "--retention-hours", "24", "--dry-run"])
+        self.assertEqual(args_vacuum.command, "vacuum")
+        self.assertEqual(args_vacuum.retention_hours, 24)
+        self.assertTrue(args_vacuum.dry_run)
+        cfg = BatchSilverConfig.from_env_and_args(args_vacuum)
+        self.assertEqual(cfg.vacuum_retention_hours, 24)
 
 
 if __name__ == "__main__":

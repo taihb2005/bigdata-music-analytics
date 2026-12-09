@@ -15,6 +15,7 @@ include:
   - path:
       - docker/compose/infra.yml
       - docker/compose/batch.yml
+      - docker/compose/scheduler.yml
       - docker/compose/stream.yml
       - docker/compose/serving.yml
     project_directory: .
@@ -26,6 +27,8 @@ networks:
     driver: bridge
 
 volumes:
+  bpr_pgdata:
+  ollama_models:
   kafka_data:
     external: true
     name: batch_kafka_data
@@ -33,6 +36,8 @@ volumes:
     external: true
     name: batch_minio_data
   redis_data:
+  airflow_postgres_data:
   redis_speed_data:
   hbase_data_v2:
   hbase_zk:
+  spark_notebook:

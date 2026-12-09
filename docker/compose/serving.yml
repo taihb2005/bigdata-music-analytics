@@ -13,31 +13,30 @@ services:
     env_file:
       - .env
     environment:
-      GOLD_MINIO_ENDPOINT: ${GOLD_MINIO_ENDPOINT:-minio:9000}
-      REDIS_URL: redis://redis:6379/${STREAM_REDIS_DB:-2}
+      REDIS_URL: redis://redis-speed:6379/0
       HBASE_HOST: hbase
     command:
       - python
       - -m
       - api.server
       - --redis-url
-      - redis://redis:6379/${STREAM_REDIS_DB:-2}
+      - redis://redis-speed:6379/0
       - --hbase-host
       - hbase
     ports:
-      - "8001:8000"
+      - "${HOST_BIND_IP:-127.0.0.1}:${API_PORT:-8001}:8000"
     depends_on:
       minio:
         condition: service_started
         required: false
-      redis:
+      redis-speed:
         condition: service_healthy
         required: false
       stream-init:
         condition: service_completed_successfully
         required: false
     restart: unless-stopped
-    mem_limit: 256m
+    mem_limit: ${API_MEM_LIMIT:-256m}
     networks:
       - music-net
 
@@ -50,11 +49,13 @@ services:
     container_name: music_dashboard
     environment:
       MUSIC_API_URL: http://api:8000
+      SPEED_API_URL: ${SPEED_API_URL:-http://speed-api:8000}
       DASHBOARD_DEFAULT_VIEW: ${DASHBOARD_DEFAULT_VIEW:-}
     ports:
-      - "8501:8501"
+      - "${HOST_BIND_IP:-127.0.0.1}:${DASHBOARD_PORT:-8501}:8501"
     depends_on:
       - api
     restart: unless-stopped
+    mem_limit: ${DASHBOARD_MEM_LIMIT:-384m}
     networks:
       - music-net

@@ -1,12 +1,11 @@
 # Offline ALS/BPR recommendation
 
-Branch `feat/recommendation` now supports CPU training for implicit-feedback ALS and BPR.
-
-The scheduled Celery task `batch.recommendation.train_models` runs daily at 02:00 UTC.
-It reads the current version of the Delta table `s3://MINIO_SILVER_BUCKET/MINIO_RECOMMENDATION_PREFIX`
-directly (only the needed columns), writes versioned artifacts to `s3://MINIO_GOLD_BUCKET/MINIO_GOLD_PREFIX`,
-and refreshes the speed Redis instance (`SPEED_REDIS_URL`, `SPEED_REDIS_PASSWORD`): Top-N scores per user
-plus track metadata that speed does not have yet. The task is routed to the `silver_cleaning` worker queue.
+Airflow trains BPR at 00:45 Vietnam time in `music_gold_bpr_daily` and Speed's ALS model at
+09:00 in `music_speed_models_daily`. Both read the current Silver Delta table
+`s3://MINIO_SILVER_BUCKET/MINIO_RECOMMENDATION_PREFIX`, write versioned artifacts under
+`RECOMMENDATION_GOLD_PREFIX` and publish per-user Top-N scores and track metadata to Speed Redis.
+The BPR job also publishes its first ten ranks per user to the Gold Delta table under
+`MINIO_GOLD_BPR_PREFIX`. Speed blends the raw model scores with listening activity at request time.
 Iterations are set per model with `RECOMMENDATION_ALS_ITERATIONS` (20) and `RECOMMENDATION_BPR_ITERATIONS` (100).
 
 See `docs/recommendation-current.md` (Vietnamese) for the full design, Redis keys, the click penalty and

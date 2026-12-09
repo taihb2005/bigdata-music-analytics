@@ -14,6 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from filelock import FileLock
 
 from batch.common.config import BatchSilverConfig
+from batch.common.spark import stop_all_sessions
 from batch.silver.delta_writer import DeltaLakeManager
 from batch.silver.job import BronzeToSilverJob
 from batch.silver.minio_sync import push_local_silver_to_minio
@@ -28,8 +29,8 @@ def build_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="run",
-        choices=["run", "inspect", "push-minio"],
-        help="Lệnh cần thực thi: 'run' (chạy job làm sạch), 'inspect' (kiểm tra các bảng Delta), hoặc 'push-minio' (đẩy toàn bộ Delta local lên MinIO S3)",
+        choices=["run", "inspect", "push-minio", "vacuum"],
+        help="Lệnh cần thực thi: 'run' (chạy job làm sạch), 'inspect' (kiểm tra các bảng Delta), 'push-minio' (đẩy toàn bộ Delta local lên MinIO S3), hoặc 'vacuum' (dọn file không còn tham chiếu trên các bảng Silver)",
     )
     parser.add_argument("--silver-path", help="Đường dẫn gốc lưu các bảng Delta tầng Silver")
     parser.add_argument("--quality-path", help="Đường dẫn gốc lưu các bảng Delta tầng Quality")
@@ -49,9 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bronze-prefix", help="Prefix tầng Bronze (mặc định: events)")
     parser.add_argument(
         "--push-minio",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
-        help="Tự động đẩy toàn bộ file Delta Silver/Quality/Demo local lên MinIO S3 sau khi chạy xong (hoặc qua SILVER_PUSH_MINIO=true)",
+        help="Đẩy toàn bộ file Delta Silver/Quality/Demo local lên MinIO S3 sau khi chạy xong (mặc định theo SILVER_PUSH_MINIO=true; truyền --no-push-minio để tắt)",
     )
     parser.add_argument(
         "--minio-silver-bucket",
@@ -88,6 +89,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Đặt lại các bảng Silver & Quality (giữ nguyên Bronze và lịch sử pipeline_runs) rồi làm sạch lại toàn bộ dữ liệu từ Bronze",
     )
     parser.add_argument("--sample", type=int, default=2, help="Số dòng mẫu hiển thị khi chạy inspect")
+    parser.add_argument(
+        "--retention-hours",
+        type=int,
+        default=None,
+        help="Số giờ giữ lại file cũ khi chạy vacuum (mặc định: 24)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Chỉ liệt kê các file sẽ bị xóa khi chạy vacuum, không xóa thật",
+    )
+    parser.add_argument(
+        "--engine",
+        choices=["spark", "legacy"],
+        default=None,
+        help="Động cơ thực thi tầng Silver: 'spark' hoặc 'legacy' (mặc định đọc từ BATCH_ENGINE trong .env)",
+    )
+    parser.add_argument(
+        "--parse-chunk-rows",
+        type=int,
+        default=None,
+        help="Số dòng tối đa mỗi chunk Parquet tạm khi staging cho Spark (mặc định: 5000)",
+    )
     return parser
 
 
@@ -103,17 +127,36 @@ def main() -> None:
         config.demo_silver_base_path = args.demo_silver_path
 
     if args.command == "inspect":
-        manager = DeltaLakeManager(config)
-        summary = {}
-        for tname in ALL_TABLE_SPECS:
-            rows = manager.read_rows(tname)
-            summary[tname] = {
-                "version": manager.table_version(tname),
-                "row_count": len(rows),
-                "sample": rows[: max(0, args.sample)],
-            }
-        print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-        return
+        try:
+            if config.engine == "spark":
+                from batch.silver.spark_delta_writer import SparkDeltaLakeManager
+
+                manager = SparkDeltaLakeManager(config)
+                try:
+                    summary = {}
+                    for tname in ALL_TABLE_SPECS:
+                        rows = manager.read_rows(tname)
+                        summary[tname] = {
+                            "version": manager.table_version(tname),
+                            "row_count": len(rows),
+                            "sample": rows[: max(0, args.sample)],
+                        }
+                finally:
+                    manager.close()
+            else:
+                manager = DeltaLakeManager(config)
+                summary = {}
+                for tname in ALL_TABLE_SPECS:
+                    rows = manager.read_rows(tname)
+                    summary[tname] = {
+                        "version": manager.table_version(tname),
+                        "row_count": len(rows),
+                        "sample": rows[: max(0, args.sample)],
+                    }
+            print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+            return
+        finally:
+            stop_all_sessions(shutdown_jvm=True)
 
     if args.command == "push-minio":
         config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -127,9 +170,27 @@ def main() -> None:
         print(json.dumps(sync_report, ensure_ascii=False, indent=2), flush=True)
         return
 
-    job = BronzeToSilverJob(config=config)
-    report = job.run()
-    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), flush=True)
+    if args.command == "vacuum":
+        stop_all_sessions(shutdown_jvm=True)
+        config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with FileLock(str(config.lock_file_path), timeout=60):
+                vacuum_report = DeltaLakeManager(config).vacuum_silver_tables(
+                    retention_hours=config.vacuum_retention_hours,
+                    dry_run=bool(args.dry_run),
+                    include_quality=config.push_include_quality,
+                )
+            print(json.dumps(vacuum_report, ensure_ascii=False, indent=2), flush=True)
+            return
+        finally:
+            stop_all_sessions(shutdown_jvm=True)
+
+    try:
+        job = BronzeToSilverJob(config=config)
+        report = job.run()
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), flush=True)
+    finally:
+        stop_all_sessions(shutdown_jvm=True)
 
 
 if __name__ == "__main__":
