@@ -77,12 +77,12 @@ DAG `music_gold_bpr_daily` tự bật khi tạo lần đầu và chạy lúc 00:
 `MINIO_GOLD_BPR_PREFIX=user_recommendations_bpr`, `BPR_POSTGRES_HOST=bpr-postgres`
 và đặt mật khẩu riêng cho `BPR_POSTGRES_PASSWORD` trước khi chạy Compose.
 
-Đặt bản mô hình đã huấn luyện tại `music_bpr/listening_bpr.npz` trên máy chạy batch.
-Job nạp các vector người dùng và bài hát vào database `music_bpr` trong service
-`bpr-postgres` (volume `bpr_pgdata`). Hai bảng `bpr_user_factors` và `bpr_track_factors`
-dùng `model_sha256` để đối chiếu với phiên bản mô hình trong Gold. Mỗi phiên bản mới
-xuất tối đa 10 bài chưa nghe cho từng người trong file sang Delta `gold/user_recommendations_bpr`.
-Để cập nhật người dùng và lượt nghe mới, thay file bằng bản huấn luyện mới trước kỳ chạy kế tiếp.
+DAG đọc `fact_listen` từ Silver và train một mô hình BPR cho cả Gold và Speed. Với mỗi
+người nghe, job xếp hạng các bài chưa nghe, ghi tối đa 10 bài đứng đầu vào bảng Delta
+`gold/user_recommendations_bpr` và gửi tối đa `RECOMMENDATION_TOP_N` bài (mặc định 50)
+cùng điểm BPR gốc sang Redis của Speed. Vector người dùng và bài hát được lưu trong
+`bpr_user_factors` và `bpr_track_factors` của PostgreSQL, cùng `model_sha256` với bản Gold.
+Nếu Redis lỗi sau khi Gold đã ghi xong, Airflow retry sẽ nạp lại điểm từ file Parquet của lần train đó.
 
 Trên dashboard batch, chọn **Gợi ý bài hát**, chọn **ALS** hoặc **BPR** rồi nhập ID người nghe.
 API tương ứng là `GET /batch/gold/recommendations/user_recommendations?algorithm=bpr&user_id=<id>`.
@@ -165,7 +165,7 @@ python -m streamlit run ui/app.py
 
 ### API speed và gợi ý bài nghe tiếp (`http://localhost:8002`)
 
-Service `speed-api` (profile `stream`) đọc Redis của speed và HBase. Gợi ý dựa vào bài user vừa nghe (đồ thị "nghe cùng nhau" cập nhật mỗi micro-batch), rerank bằng điểm BPR/ALS do DAG `music_speed_models_daily` cập nhật lúc 09:00 giờ Việt Nam.
+Service `speed-api` (profile `stream`) đọc Redis của speed và HBase. Khi có request gợi ý, Speed mặc định trộn 70% điểm realtime với 30% điểm BPR đã chuẩn hóa. DAG `music_gold_bpr_daily` cập nhật BPR lúc 00:45 và `music_speed_models_daily` cập nhật ALS lúc 09:00 giờ Việt Nam.
 
 ```powershell
 Invoke-RestMethod 'http://localhost:8002/users/<user>/analytics?top=10&recent=10'
@@ -173,7 +173,9 @@ Invoke-RestMethod 'http://localhost:8002/global/top?kind=tracks&window=1h&k=10'
 Invoke-RestMethod 'http://localhost:8002/users/<user>/recommendations?k=10'      # rerank=bpr|als|none, rerank_weight=0.3
 Invoke-RestMethod -Method Post -ContentType 'application/json' -Body '{"track_id": "t:..."}' `
   'http://localhost:8002/users/<user>/recommendations/click'
-# Chạy thêm một lượt train ALS/BPR
+# Train BPR cho Gold và Speed
+docker compose exec airflow-scheduler airflow dags trigger music_gold_bpr_daily
+# Train ALS cho Speed
 docker compose exec airflow-scheduler airflow dags trigger music_speed_models_daily
 ```
 

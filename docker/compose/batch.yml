@@ -27,7 +27,6 @@ services:
     build:
       context: .
       dockerfile: docker/batch.Dockerfile
-    container_name: batch_kafka_init
     env_file:
       - .env
     command: ["python", "-m", "batch.bronze.producer", "init-topics"]
