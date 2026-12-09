@@ -5,6 +5,7 @@ the legacy stream interface. The serving command starts batch.gold.api.
 
 Các đường dẫn của speed layer (chạy bằng python -m stream.api.server):
   GET /health
+  GET /users?q=<chuỗi>&model=bpr|als&limit=1000      danh sách user (nhiều lượt nghe trước), quét Redis ở nền
   GET /users/<username>/analytics?top=10&recent=10   thống kê của user (Redis)
   GET /users/<username>/trend?n=20                   xu hướng N lượt nghe gần nhất (Redis)
   GET /users/<username>/events?limit=20              scrobble mới nhất (HBase)
@@ -112,6 +113,55 @@ class PooledHBaseReader:
         return []
 
 
+class UserDirectory:
+    """Danh sách user cho UI chọn, quét Redis trong luồng nền và giữ trong bộ nhớ.
+
+    Quét cả keyspace (list_users) mất cỡ chục giây, lâu hơn timeout của UI, nên request chỉ đọc bản đã có.
+    Bản cũ hơn `max_age` giây vẫn được trả ngay, đồng thời quét lại ở nền; chưa có bản nào thì báo 503.
+    """
+
+    def __init__(self, load, max_age: float = 600, clock=time.time) -> None:
+        self._load = load
+        self.max_age = max_age
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._users: list[dict] | None = None
+        self._built_at: float | None = None
+        self._error: str | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def building(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def refresh(self, wait: bool = False) -> None:
+        """Quét lại ở nền (bỏ qua nếu đang quét); `wait` để chờ xong (dùng trong test)."""
+        with self._lock:
+            if not self.building:
+                self._thread = threading.Thread(target=self._run, name="user-directory", daemon=True)
+                self._thread.start()
+            thread = self._thread
+        if wait:
+            thread.join()
+
+    def _run(self) -> None:
+        try:
+            users = self._load()
+        except Exception as exc:  # noqa: BLE001 (Redis lỗi: giữ bản cũ, lần gọi sau thử lại)
+            self._error = str(exc)
+            return
+        self._users, self._built_at, self._error = users, self.clock(), None
+
+    def snapshot(self) -> tuple[list[dict], float]:
+        users, built_at = self._users, self._built_at
+        if users is None or self.clock() - built_at > self.max_age:
+            self.refresh()
+        if users is None:
+            detail = f" (lần trước lỗi: {self._error})" if self._error else ""
+            raise ApiError(503, f"Đang tạo danh sách user, thử lại sau ít phút{detail}")
+        return users, built_at
+
+
 class AnalyticsReader:
     """Gom các lần đọc MinIO Gold / Redis / HBase thành các hàm trả về dict (tách khỏi HTTP để test)."""
 
@@ -127,6 +177,11 @@ class AnalyticsReader:
         self.store = store
         self.clock = clock
         self.gold = gold_store
+        self.users = None
+        if redis_client is not None:
+            from stream.storage.redis_reader import list_users
+
+            self.users = UserDirectory(lambda: list_users(redis_client), clock=clock)
         if gold_rec_store is not None:
             self.gold_rec = gold_rec_store
         elif gold_store is not None:
@@ -152,6 +207,18 @@ class AnalyticsReader:
             available = getattr(self.store, "available", None)
             hbase = self.store is not None and (available() if callable(available) else True)
             return {"status": "ok", "hbase": hbase}
+        if parts == ["users"]:
+            if self.users is None:
+                raise ApiError(503, "Redis chưa sẵn sàng")
+            users, built_at = self.users.snapshot()
+            text = query.get("q", [""])[0].strip().lower()
+            model = query.get("model", [""])[0].strip().lower()
+            if model and model not in {"bpr", "als"}:
+                raise ApiError(400, "model phải là bpr hoặc als")
+            matched = [user for user in users
+                       if text in user["username"] and (not model or model in user["models"])]
+            return {"total": len(matched), "built_at": int(built_at), "building": self.users.building,
+                    "users": matched[:_int_param(query, "limit", 1000, 1, 20000)]}
         if parts[:3] == ["batch", "gold", "recommendations"]:
             return self.gold_recommendations_result(parts[3:], query)
         if parts[:2] == ["batch", "gold"]:
@@ -408,10 +475,9 @@ def main() -> None:
         gold_rec = DeltaRecommendationStore(Settings.for_als_recommendations())
     except (ImportError, ValueError) as exc:
         print(f"Gold API chưa sẵn sàng ({type(exc).__name__})", file=sys.stderr)
-    server = ThreadingHTTPServer(
-        (args.host, args.port),
-        make_handler(AnalyticsReader(redis_client, store, gold_store=gold, gold_rec_store=gold_rec)),
-    )
+    reader = AnalyticsReader(redis_client, store, gold_store=gold, gold_rec_store=gold_rec)
+    reader.users.refresh()  # quét sẵn danh sách user để UI mở lần đầu không phải chờ
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(reader))
     print(f"API nghe ở http://{args.host}:{args.port}")
     try:
         server.serve_forever()

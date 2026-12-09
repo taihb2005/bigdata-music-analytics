@@ -1,7 +1,8 @@
-"""Read published batch results and Spark ALS Delta recommendations over HTTP."""
+"""Read published batch results and Delta recommendations over HTTP."""
 import argparse
 import json
 import logging
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -34,26 +35,45 @@ def _derive_recommendation_store(store):
         return None
     load_env()
     rec_prefix = require_env("MINIO_GOLD_ALS_PREFIX")
-    return DeltaRecommendationStore(store.settings.with_prefix(rec_prefix))
+    return DeltaRecommendationStore(store.settings.with_prefix(rec_prefix),
+                                    cache_seconds=DeltaRecommendationStore.SERVING_CACHE_SECONDS)
 
 
 class GoldReader:
     def __init__(self, store, rec_store=None):
         self.store = store
         self.rec_store = rec_store if rec_store is not None else _derive_recommendation_store(store)
+        self._bpr_store = None
+        self._bpr_lock = threading.Lock()
+
+    def bpr_store(self):
+        """Một kho BPR dùng chung cho mọi request, để giữ được bảng đã đọc trong RAM (xem DeltaRecommendationStore)."""
+        with self._bpr_lock:
+            if self._bpr_store is None:
+                self._bpr_store = DeltaRecommendationStore(
+                    Settings.for_bpr_recommendations(), algorithm="bpr",
+                    cache_seconds=DeltaRecommendationStore.SERVING_CACHE_SECONDS,
+                )
+            return self._bpr_store
 
     def _route_recommendations(self, tail_parts, query):
         if len(tail_parts) > 1:
             raise ApiError(404, "Không có đường dẫn này")
-        if self.rec_store is None:
-            raise ApiError(503, "API chưa cấu hình kho Gold")
+        algorithm = query.get("algorithm", ["als"])[0]
+        if algorithm not in ("als", "bpr"):
+            raise ApiError(400, "algorithm phải là als hoặc bpr")
         run = query.get("run_id", [None])[0]
         if run is not None and not RUN_ID.fullmatch(run):
             raise ApiError(400, "run_id không hợp lệ")
         limit = integer_param(query, "limit", 100, 1, 1000)
         offset = integer_param(query, "offset", 0, 0, 2**63 - 1)
         try:
-            manifest = self.rec_store.manifest(run) if run else self.rec_store.latest()
+            rec_store = self.rec_store
+            if algorithm == "bpr":
+                rec_store = self.bpr_store()
+            if rec_store is None:
+                raise ApiError(503, "API chưa cấu hình kho Gold")
+            manifest = rec_store.manifest(run) if run else rec_store.latest()
             if manifest is None:
                 raise ApiError(
                     404,
@@ -62,12 +82,16 @@ class GoldReader:
             if not tail_parts:
                 return manifest
             table = tail_parts[0]
+            if table == "users":
+                users = rec_store.users()
+                return {"algorithm": manifest.get("algorithm"), "run_id": manifest.get("run_id"),
+                        "total": len(users), "users": users}
             if table not in manifest["tables"]:
                 raise ApiError(404, "Không có bảng này trong lần xuất gợi ý Gold đã chọn")
             user_id = query.get("user_id", [""])[0].strip()
             if user_id and table != USER_RECOMMENDATIONS_TABLE:
                 raise ApiError(400, "Bảng này không có bộ lọc user_id")
-            return self.rec_store.page(
+            return rec_store.page(
                 manifest,
                 table,
                 offset,
@@ -138,6 +162,13 @@ def make_handler(reader):
     return Handler
 
 
+def _warm_recommendations(load):
+    try:
+        load()
+    except Exception as exc:  # noqa: BLE001 (request sau sẽ thử lại và báo lỗi)
+        logging.warning("Chưa đọc sẵn được bảng gợi ý: %s", type(exc).__name__)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="0.0.0.0")
@@ -149,12 +180,17 @@ def main():
     load_env()
     try:
         store = GoldStore(Settings.from_env())
-        rec_store = GoldStore.for_recommendations(Settings.for_als_recommendations())
+        rec_store = DeltaRecommendationStore(Settings.for_als_recommendations(),
+                                             cache_seconds=DeltaRecommendationStore.SERVING_CACHE_SECONDS)
     except ValueError as exc:
         logging.error("Gold configuration error: %s", exc)
         store = None
         rec_store = None
-    with ThreadingHTTPServer((args.host, args.port), make_handler(GoldReader(store, rec_store))) as server:
+    reader = GoldReader(store, rec_store)
+    # Đọc sẵn hai bảng gợi ý (chậm qua mạng) để request đầu không phải chờ.
+    for load in ((lambda: reader.rec_store and reader.rec_store.latest()), (lambda: reader.bpr_store().latest())):
+        threading.Thread(target=_warm_recommendations, args=(load,), daemon=True).start()
+    with ThreadingHTTPServer((args.host, args.port), make_handler(reader)) as server:
         server.serve_forever()
 
 

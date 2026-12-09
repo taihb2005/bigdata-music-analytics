@@ -27,6 +27,8 @@ networks:
     driver: bridge
 
 volumes:
+  bpr_pgdata:
+  ollama_models:
   kafka_data:
     external: true
     name: batch_kafka_data

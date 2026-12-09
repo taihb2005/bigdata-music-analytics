@@ -7,6 +7,7 @@ x-airflow-common: &airflow-common
     context: .
     dockerfile: docker/airflow.Dockerfile
   profiles: ["batch", "all"]
+  working_dir: /opt/airflow
   env_file:
     - .env
   environment: &airflow-common-env
@@ -35,6 +36,7 @@ x-airflow-common: &airflow-common
     - ./stream:/opt/airflow/app/stream:ro
     - ./data/producer:/opt/airflow/data/producer
     - ./data/delta:/opt/airflow/data/delta
+    - ./data/embeddings:/opt/airflow/data/embeddings
     - ./dataset/users:/opt/airflow/app/dataset/users:ro
   user: "${AIRFLOW_UID:?Set AIRFLOW_UID in .env}:0"
   depends_on: &airflow-common-depends-on
@@ -78,8 +80,8 @@ services:
     command:
       - -c
       - |
-        mkdir -p /opt/airflow/{logs,dags,plugins,config,data/producer,data/delta}
-        chown -R "${AIRFLOW_UID:?Set AIRFLOW_UID in .env}:0" /opt/airflow/{logs,dags,plugins,config,data/producer,data/delta}
+        mkdir -p /opt/airflow/{logs,dags,plugins,config,data/producer,data/delta,data/embeddings}
+        chown -R "${AIRFLOW_UID:?Set AIRFLOW_UID in .env}:0" /opt/airflow/{logs,dags,plugins,config,data/producer,data/delta,data/embeddings}
         exec /entrypoint airflow version
     environment:
       <<: *airflow-common-env
@@ -207,6 +209,8 @@ services:
       kafka-init:
         condition: service_completed_successfully
       minio:
+        condition: service_started
+      embedding-ollama:
         condition: service_started
 
   airflow-spark-worker:

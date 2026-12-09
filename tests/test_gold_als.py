@@ -111,6 +111,9 @@ class DeltaRecommendationStoreTests(unittest.TestCase):
             self.assertEqual(page["rows"][0]["rec_source"], "als_7d")
             self.assertEqual(page["rows"][19]["rec_source"], "trending_7d_fallback")
 
+            users = reader.route("/batch/gold/recommendations/users", {})
+            self.assertEqual((users["total"], users["users"]), (1, ["alice"]))
+
             with self.assertRaises(ApiError) as ctx:
                 reader.route("/batch/gold/recommendations/item_similar_tracks", {})
             self.assertEqual(ctx.exception.status, 404)

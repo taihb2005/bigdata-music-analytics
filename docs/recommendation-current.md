@@ -1,15 +1,15 @@
 # Luồng Recommendation hiện tại
 
-Hệ thống gợi ý là hybrid: ALS/BPR train trên toàn bộ lịch sử (Silver) mỗi ngày; **speed** cập nhật đồ thị
+Hệ thống gợi ý là hybrid: **batch** train ALS/BPR trên toàn bộ lịch sử mỗi ngày; **speed** cập nhật đồ thị
 "nghe cùng nhau" theo từng lượt nghe. API trộn hai nguồn, rồi giảm điểm các bài gợi ý user vừa bấm nghe.
 
-**Ai train điểm ALS/BPR cho speed:** speed tự train (`python -m stream.tools.train_model_scores`, mục 1.1) để
-không phụ thuộc lịch của batch. Batch vẫn giữ gợi ý dài hạn của riêng mình trong Gold (`gold/user_recommendations*`,
-API `/batch/gold/recommendations`). Speed chỉ **đọc** Silver của batch, không ghi gì lên MinIO. DAG
-`music_speed_models_daily` (mục 1) làm cùng việc và ghi cùng khóa Redis, chạy hay không cũng được.
+**Ai train điểm ALS/BPR cho speed (chốt 09/12):** batch train (mục 1), speed **kéo** kết quả về Redis
+(`python -m stream.tools.pull_model_scores`, mục 1.1). Một model dùng chung cho Gold và speed. Speed chỉ **đọc**
+MinIO của batch; batch không ghi thẳng vào `redis-speed` (cổng chỉ mở cho máy speed), nên bước "nạp Redis" của
+DAG bên batch không dùng cho máy speed ở máy khác. `stream/tools/train_model_scores.py` giữ làm dự phòng.
 
 ```text
-BATCH (mỗi ngày 02:00 UTC)                     SPEED (mỗi micro-batch)
+BATCH (mỗi ngày)                               SPEED (mỗi micro-batch)
 Silver fact_listen (Delta trên MinIO)          Kafka: lượt nghe mới
         │ đọc thẳng Delta, chỉ cột cần                 │
         ▼                                              ▼
@@ -30,7 +30,8 @@ Train ALS + BPR (implicit, CPU)                        │  nghe đúng bài v�
 
 ## 1. Batch: train ALS/BPR
 
-DAG Airflow `music_speed_models_daily` chạy hằng ngày lúc 02:00 UTC trên queue `gold`.
+DAG `music_gold_bpr_daily` train BPR lúc 00:45 trên queue `default`. DAG
+`music_speed_models_daily` train ALS lúc 09:00 trên queue `gold`. Cả hai dùng giờ Việt Nam.
 
 1. Đọc **bản hiện hành** của bảng Delta `s3://silver/fact_listen` thẳng qua S3 (`deltalake`), chỉ các cột
    `user_id, track_id, track_name, artist_name, album_name, artist_id, listened_at`. Delta log quyết định file
@@ -42,14 +43,33 @@ DAG Airflow `music_speed_models_daily` chạy hằng ngày lúc 02:00 UTC trên 
    (`filter_already_liked_items`).
 4. Ghi artifact vào Gold: `s3://gold/recommendation/<model>/<epoch>/` gồm `<model>_recommendations.parquet`,
    `user_mapping.json`, `track_mapping.json`, `_manifest.json`.
-5. Nạp Top-N vào Redis speed (thay hẳn lần chạy trước, TTL 7 ngày).
+5. Với BPR, lưu factors vào pgvector và ghi tối đa 10 bài đứng đầu của mỗi user cùng điểm BPR gốc
+   vào bảng Delta `MINIO_GOLD_BPR_PREFIX`. Nạp Top-N vào Redis speed (TTL 7 ngày). Gold lưu
+   đường dẫn Parquet của lần train để có thể nạp lại đúng điểm nếu bước Redis cần chạy lại.
 6. Ghi metadata (tên bài, nghệ sĩ, album) cho các bài model gợi ý mà Redis speed **chưa có** (không ghi đè
    metadata realtime). Trước đây ~5% bài model gợi ý bị API bỏ qua vì thiếu metadata.
 
 Kết quả lần chạy thật gần nhất (Silver của nhóm): 742k lượt nghe, 828 user × 355k bài, ALS 20 vòng + BPR 100
 vòng, 41.400 dòng mỗi model, điền 2.693 metadata, tổng 63 giây.
 
-### 1.1. Speed tự train (cách đang dùng)
+### 1.1. Speed kéo điểm từ batch (cách đang dùng từ 09/12)
+
+`stream/tools/pull_model_scores.py`: với mỗi model, tìm thư mục `gold/<RECOMMENDATION_GOLD_PREFIX>/<model>/<epoch>/`
+mới nhất **đã có `_manifest.json`** (batch ghi manifest cuối cùng, nên có manifest là lần chạy đã xong), tải
+`<model>_recommendations.parquet` (~0,5 MB), ghi metadata bài nếu file có cột `track/artist`, rồi thay toàn bộ
+`rec:model:<model>:user:*` (`replace_all`). TTL = 7 ngày **tính từ `<epoch>`** (lúc batch train): batch ngừng
+train thì điểm vẫn hết hạn đúng hẹn; lần chạy đã quá 7 ngày thì bỏ qua. Không nạp được model nào thì thoát mã 1.
+
+```powershell
+python -m stream.tools.pull_model_scores                  # cả ALS và BPR
+python -m stream.tools.pull_model_scores --models bpr      # chỉ BPR
+```
+
+Máy speed chạy bằng Task Scheduler "Speed - pull ALS-BPR tu batch" lúc 09:30 hằng ngày (chạy bù khi máy bật lại; một lần lấy được cả BPR 00:45 và ALS 09:00 của cùng ngày),
+gọi `data/scheduled/pull_model_scores.cmd`, log `data/logs/pull_model_scores.log`. Lần 09/12: ALS + BPR mỗi model
+41.550 dòng, 831 user, ~35 s (chủ yếu là quét khóa cũ trong Redis).
+
+### 1.2. Speed tự train (dự phòng, dùng tới 09/12)
 
 `stream/tools/train_model_scores.py` làm bước 1–3, 5, 6 ở trên bằng đúng code của batch, bỏ bước 4 (không upload
 Gold). Redis mặc định là `SPEED_REDIS_URL`, nếu không có thì `redis://<REDIS_SPEED_BIND_IP>:<REDIS_SPEED_HOST_PORT>/0`.
@@ -93,22 +113,19 @@ Mọi tham số train đều đặt được riêng cho từng model bằng `REC
 `DEFAULT_PARAMS` trong `batch/gold/recommendation/trainer.py` (hàm `model_params_from_env`, `evaluate_recs
 --models` cũng dùng hàm này). Vì vậy `RECOMMENDATION_ITERATIONS` cũ vẫn có tác dụng nếu không đặt biến riêng.
 (Trước đây compose luôn đặt biến này bằng 20 nên BPR chỉ chạy 20 vòng thay vì 100.) Biến mới chỉ cần thêm vào
-`.env`: `airflow-spark-worker` đã nạp `env_file: .env`.
+`.env` của Airflow worker chạy model tương ứng.
 
 ## 2. Triển khai
 
-**Image batch** (`docker/airflow.Dockerfile`) cần:
-
-- `libgomp1`: thiếu thì `implicit` không import được trong image Airflow.
-- `PYTHONPATH=/opt/airflow/app` và thư mục `stream/` được gắn vào container để ghi điểm vào Redis.
-- `implicit`, `scipy` trong `requirements/batch.txt` (`interactions.py` import trực tiếp).
+Image Airflow (`docker/airflow.Dockerfile`) có `libgomp1`, `implicit`, `scipy` và module
+`stream.processing.model_scores` để worker train trên CPU và ghi điểm vào Redis.
 
 **Batch worker phải tới được Redis speed:**
 
 - Batch và speed chạy chung một máy: mặc định `redis://redis-speed:6379/0` qua mạng `music-net`
   (`redis-speed` khai báo trong `docker/compose/infra.yml`, bật cùng profile `batch`).
 - Artifact ghi vào bucket gold dưới prefix `RECOMMENDATION_GOLD_PREFIX` (mặc định `recommendation`), tách khỏi
-  `MINIO_GOLD_PREFIX` (`batch_analysis`) của tác vụ phân tích Gold.
+  `MINIO_GOLD_PREFIX` (`batch_analysis`) của báo cáo Gold.
 - Khác máy (qua Tailscale):
   - Máy speed: đặt `REDIS_SPEED_BIND_IP=<ip-tailscale-máy-speed>` trong `.env` (`tailscale ip -4`), rồi tạo lại
     `redis-speed`: `docker compose --profile stream up -d redis-speed`. Mặc định cổng chỉ mở ở `127.0.0.1`.
@@ -127,7 +144,7 @@ Mọi tham số train đều đặt được riêng cho từng model bằng `REC
 | `analytics:v2:rec:pop:<giờ>` | ZSET | lượt nghe theo giờ (cho "trending 24 giờ") | 3 ngày |
 | `analytics:v2:rec:pop:24h` | ZSET | tổng 24 bucket giờ, Spark tính sẵn sau micro-batch (tối đa 1 lần/60 s) | 3 ngày |
 | `analytics:v2:rec:track:<track>` | HASH | tên bài, nghệ sĩ, album, artist_id | 30 ngày |
-| `analytics:v2:rec:model:{als,bpr}:user:<u>` | ZSET | Top-50 của model → điểm (`train_model_scores`) | 7 ngày |
+| `analytics:v2:rec:model:{als,bpr}:user:<u>` | ZSET | Top-50 của model → điểm (`pull_model_scores`) | 7 ngày từ lúc batch train |
 | `analytics:v2:rec:user:<u>:served` | ZSET | bài API vừa gợi ý → lúc gợi ý + hạng × 0,001 | 6 giờ |
 | `analytics:v2:rec:user:<u>:penalty` | ZSET | bài gợi ý user đã bấm nghe → lúc bấm | 7 ngày |
 | `analytics:v2:rec:user:<u>:skip` | ZSET | bài gợi ý bị bỏ qua → số lần | 3 ngày từ lần bỏ qua cuối |
@@ -357,10 +374,11 @@ python -m stream.tools.evaluate_recs --file data/replay/bronze_team.jsonl --mode
 # Toàn bộ stack
 docker compose --profile all up -d --build
 
-# Train điểm ALS/BPR cho speed ngay
-python -m stream.tools.train_model_scores
-# (hoặc qua DAG của batch)
+# Chạy thêm một lượt train và kiểm tra trạng thái trong Airflow
+docker compose exec airflow-scheduler airflow dags trigger music_gold_bpr_daily
+docker compose exec airflow-scheduler airflow dags list-runs music_gold_bpr_daily
 docker compose exec airflow-scheduler airflow dags trigger music_speed_models_daily
+docker compose exec airflow-scheduler airflow dags list-runs music_speed_models_daily
 
 # Gọi API
 curl "http://localhost:8002/users/<user>/recommendations?k=10"

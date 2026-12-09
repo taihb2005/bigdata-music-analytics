@@ -30,10 +30,13 @@ Speed gợi ý dựa vào **những bài user vừa nghe** (`stream/processing/r
 - Bỏ bài user vừa nghe, tối đa 2 bài mỗi nghệ sĩ, mỗi gợi ý kèm lý do (`reason`). User chưa có lịch sử thì trả bài đang thịnh hành.
 - Khóa bài hát là `track_id` chung (`common/ids.py`), khớp với batch, để ghép điểm BPR/ALS.
 
-Điểm ALS/BPR do speed **tự train** hằng ngày từ Silver của batch (chỉ đọc), không chờ DAG của batch:
+Điểm ALS/BPR do **batch train** (DAG `music_gold_bpr_daily` 00:45, `music_speed_models_daily` 09:00 giờ VN) và
+xuất lên `gold/recommendation/<als|bpr>/<epoch>/` trên MinIO của batch. Speed **tự kéo** bản mới nhất về
+`redis-speed` (chỉ đọc MinIO, batch không cần cổng hay mật khẩu Redis của speed):
 
 ```bash
-python -m stream.tools.train_model_scores      # đặt lịch hằng ngày; điểm có TTL 7 ngày
+python -m stream.tools.pull_model_scores       # đặt lịch hằng ngày (máy speed: 09:30); TTL 7 ngày tính từ lúc batch train
+python -m stream.tools.train_model_scores      # dự phòng: speed tự train từ Silver nếu batch ngừng xuất
 ```
 
 Chi tiết: `docs/recommendation-current.md` mục 1.1.
@@ -56,7 +59,7 @@ STREAM_MAX_OFFSETS_PER_TRIGGER=10000           # đọc bù nhanh hơn (mặc đ
 
 Rồi tạo lại riêng Spark: `docker compose --profile stream up -d --no-deps spark-speed-layer`. Replay (`replay`, `replay-real`) cũng ghi vào Kafka này, vào topic `events.demo.lastfm` mà batch consumer không đọc.
 
-Khi đọc Kafka chung, tạm dừng DAG `music_batch_hourly` trên máy speed để hai máy không gọi trùng API Last.fm.
+Khi đọc Kafka chung, dùng profile `stream` trên máy speed. Nếu máy này cũng chạy Airflow, tạm dừng lịch `music_batch_hourly` bằng `docker compose exec airflow-scheduler airflow dags pause music_batch_hourly` để tránh hai máy cùng gọi Last.fm bằng một API key.
 
 ## Demo thời gian thực bằng dữ liệu thật
 
@@ -66,6 +69,16 @@ Producer batch lấy dữ liệu theo giờ, nên lượt nghe thật tới spee
 docker compose --profile replay run --rm replay-real                          # 5 event/giây
 $env:REPLAY_RATE=20; docker compose --profile replay run --rm replay-real     # đổi tốc độ (đặt trên máy host, -e không có tác dụng)
 ```
+
+`replay-real` phát **toàn bộ** các lần chạy (khoảng 56 nghìn lượt, từ tháng 7 tới 29/11) theo thứ tự lúc nghe, nên phải gửi gần hết mới tới đoạn "gần bây giờ". Như vậy cửa sổ 5 phút/1 giờ trống rất lâu. Để demo, dùng chế độ **live**: cắt N phút cuối ra file nhỏ (đọc nhanh, không phải đọc lại 689 MB), rồi gửi đúng nhịp lúc nghe thật, với lúc nghe = lúc gửi. 60 phút cuối có 3.693 lượt, khoảng 1 lượt/giây, và không lượt nào bị tính là đến muộn.
+
+```powershell
+python stream/producer/replay_scrobbles.py --file data/producer/runs --last-minutes 60 --save data/replay/demo_live.jsonl   # một lần, ~20 giây
+docker run --rm --network music-net -v "${PWD}\data\replay:/app/replay:ro" -v "${PWD}\stream\producer:/app/stream/producer:ro" `
+  music-stream:local python -u stream/producer/replay_scrobbles.py --bootstrap-servers kafka:9094 --file /app/replay/demo_live.jsonl --live   # --speed 2 để tua nhanh
+```
+
+Phải gửi qua mạng Docker (`kafka:9094`). Cổng 9092 trên host quảng bá địa chỉ Kafka của máy batch, nên client chạy ngoài Docker sẽ ghi nhầm sang Kafka bên đó. Mỗi lần phát lại tạo `event_id` mới, nên lượt nghe demo được cộng vào thống kê của user.
 
 - Bài, nghệ sĩ, thời lượng, tag là dữ liệu thật; chỉ thời điểm nghe được dời (giữ khoảng cách giữa các lượt nghe), và `event_id` được tính lại theo công thức của producer.
 - Các lần chạy chồng nhau được khử trùng theo `event_id` rồi phát theo thứ tự thời gian. Ghi vào `events.demo.lastfm`, nên không lẫn vào Bronze.
@@ -107,6 +120,7 @@ Spark **chỉ đọc Kafka** (`events.bronze.lastfm`, `events.demo.lastfm`) rồ
 ## API
 
 ```bash
+curl "localhost:8002/users?q=abc&model=bpr&limit=50"        # danh sách user (nhiều lượt nghe trước); quét Redis ở nền, làm mới 10 phút/lần
 curl "localhost:8002/users/<username>/recommendations?k=10"   # gợi ý bài nghe tiếp (rerank BPR/ALS)
 curl "localhost:8002/users/<username>/analytics?top=10&recent=10"
 curl "localhost:8002/users/<username>/trend?n=20"            # xu hướng N lượt nghe gần nhất

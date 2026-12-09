@@ -38,6 +38,7 @@ Copy-Item .env.example .env
 | Kafka External | `KAFKA_EXTERNAL_PORT` | `9092` | `${HOST_BIND_IP:-127.0.0.1}` |
 | Redis (broker của Airflow) | `REDIS_PORT` | `6379` (cần mật khẩu) | `${HOST_BIND_IP:-127.0.0.1}` |
 | Redis của speed (`redis-speed`) | `REDIS_SPEED_HOST_PORT` | `6380` (cần mật khẩu) | `127.0.0.1` |
+| Airflow | `AIRFLOW_PORT` | `8082` | Máy chạy batch |
 | API speed (`speed-api`) | `SPEED_API_HOST_PORT` | `8002` → `8000` | `127.0.0.1` |
 | HBase Master, Thrift | — | `16010`, `9090` | `${HOST_BIND_IP:-127.0.0.1}` |
 
@@ -45,14 +46,14 @@ Copy-Item .env.example .env
 
 ## 2. Khởi động bằng Docker Compose
 
-`docker-compose.yml` gốc nạp các file con trong `docker/compose/` (`infra.yml`, `batch.yml`, `scheduler.yml`, `stream.yml`, `serving.yml`) và chia rõ theo `--profile`:
+`docker-compose.yml` gốc nạp các file con trong `docker/compose/` (`infra.yml`, `batch.yml`, `scheduler.yml`, `stream.yml`, `serving.yml`) theo profile.
 
-### A. Xem dữ liệu Gold đã xuất (không bật Kafka / HBase)
-Khi đã có dữ liệu Gold trong MinIO:
+### A. Đọc kết quả Gold đã xuất qua API và Dashboard
 ```powershell
 docker compose --profile gold up -d --build
 docker compose --profile gold logs --tail 20 api
 ```
+Để tính lại Gold từ Silver, dùng profile `batch` ở mục C.
 
 ### B. Chỉ bật luồng Stream (Speed Layer + API + Dashboard)
 Khởi động `kafka`, `kafka-init`, `redis`, `redis-speed`, `hbase`, `stream-init`, `spark-speed-layer`, `speed-api`, `api`, `dashboard`:
@@ -64,9 +65,40 @@ docker compose --profile stream logs -f spark-speed-layer speed-api
 
 ### C. Chỉ bật luồng Batch (Ingestion → Bronze → Silver → Gold + Serving)
 Airflow điều phối ingestion, Silver và Gold. Sau khi khởi động, bật DAG `music_batch_hourly` và `music_speed_models_daily` trong giao diện Airflow (mặc định cổng 8082).
+Profile này khởi động Airflow, PostgreSQL, các worker và Ollama. Khi thiết lập từ `.env.example`, đặt mật khẩu quản trị, mật khẩu PostgreSQL, JWT secret và API secret riêng. Tạo giá trị cho `AIRFLOW_FERNET_KEY` bằng `python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"`.
 ```powershell
 docker compose --profile batch up -d --build
 ```
+
+Mở Airflow ở `http://localhost:8082` và đăng nhập bằng `AIRFLOW_ADMIN_USER` và `AIRFLOW_ADMIN_PASSWORD` trong `.env`. Bật DAG `music_batch_hourly` để tạo dữ liệu Silver và `music_gold_als_daily` nếu cần kết quả Spark ALS lúc 00:45 giờ Việt Nam. Hai DAG thay Celery Beat được bật khi tạo lần đầu.
+
+DAG `music_gold_bpr_daily` tự bật khi tạo lần đầu và chạy lúc 00:45 giờ Việt Nam trên
+`airflow-worker`. ALS chạy trên `airflow-spark-worker`. Để xuất BPR ngay, chọn
+**Trigger DAG** cho `music_gold_bpr_daily`. Khi triển khai với file `.env` cũ, thêm
+`MINIO_GOLD_BPR_PREFIX=user_recommendations_bpr`, `BPR_POSTGRES_HOST=bpr-postgres`
+và đặt mật khẩu riêng cho `BPR_POSTGRES_PASSWORD` trước khi chạy Compose.
+
+DAG đọc `fact_listen` từ Silver và train một mô hình BPR cho cả Gold và Speed. Với mỗi
+người nghe, job xếp hạng các bài chưa nghe, ghi tối đa 10 bài đứng đầu vào bảng Delta
+`gold/user_recommendations_bpr` và gửi tối đa `RECOMMENDATION_TOP_N` bài (mặc định 50)
+cùng điểm BPR gốc sang Redis của Speed. Vector người dùng và bài hát được lưu trong
+`bpr_user_factors` và `bpr_track_factors` của PostgreSQL, cùng `model_sha256` với bản Gold.
+Nếu Redis lỗi sau khi Gold đã ghi xong, Airflow retry sẽ nạp lại điểm từ file Parquet của lần train đó.
+
+Trên dashboard batch, chọn **Gợi ý bài hát**, chọn **ALS** hoặc **BPR** rồi nhập ID người nghe.
+API tương ứng là `GET /batch/gold/recommendations/user_recommendations?algorithm=bpr&user_id=<id>`.
+Bỏ `algorithm` để đọc ALS.
+
+Ở phút 45 mỗi giờ, DAG `music_track_embeddings_hourly` chạy trên `airflow-worker`. Worker đọc
+`dim_track` và `dim_artist` tại `SILVER_BASE_PATH`, lấy tên gốc và tối đa 5 tag của bài (dùng tag
+của nghệ sĩ khi bài thiếu tag). Lần đầu có dữ liệu, Ollama tự tải `nomic-embed-text:v1.5`.
+Các lần sau chỉ gửi lại bài có nội dung đầu vào thay đổi hoặc chưa có trong đầu ra.
+
+Vector 768 chiều được lưu trên máy host ở `data/embeddings/nomic_v15/part-*.parquet`.
+Mỗi dòng gồm `track_id`, `model`, `input_hash` (SHA-256 của văn bản UTF-8 gửi Ollama) và
+`embedding`. Cache notebook cũ chỉ có ID và vector, có thể đã dùng thêm mô tả bài hát.
+Lần chạy đầu của worker tạo bộ vector từ nội dung Silver hiện tại. Theo dõi tiến độ bằng
+log của tác vụ `sync_track_embeddings` trong Airflow.
 
 ### D. Bật toàn bộ hệ thống Lambda (Batch + Stream + Gold + Serving)
 ```powershell
@@ -134,7 +166,7 @@ python -m streamlit run ui/app.py
 
 ### API speed và gợi ý bài nghe tiếp (`http://localhost:8002`)
 
-Service `speed-api` (profile `stream`) đọc Redis của speed và HBase. Gợi ý dựa vào bài user vừa nghe (đồ thị "nghe cùng nhau" cập nhật mỗi micro-batch), rerank bằng điểm BPR/ALS mà speed tự train hằng ngày từ Silver (`python -m stream.tools.train_model_scores`).
+Service `speed-api` (profile `stream`) đọc Redis của speed và HBase. Khi có request gợi ý, Speed mặc định trộn 70% điểm realtime với 30% điểm BPR đã chuẩn hóa. DAG `music_gold_bpr_daily` cập nhật BPR lúc 00:45 và `music_speed_models_daily` cập nhật ALS lúc 09:00 giờ Việt Nam.
 
 ```powershell
 Invoke-RestMethod 'http://localhost:8002/users/<user>/analytics?top=10&recent=10'
@@ -142,8 +174,10 @@ Invoke-RestMethod 'http://localhost:8002/global/top?kind=tracks&window=1h&k=10'
 Invoke-RestMethod 'http://localhost:8002/users/<user>/recommendations?k=10'      # rerank=bpr|als|none, rerank_weight=0.3
 Invoke-RestMethod -Method Post -ContentType 'application/json' -Body '{"track_id": "t:..."}' `
   'http://localhost:8002/users/<user>/recommendations/click'
-# Train điểm ALS/BPR cho speed ngay
-python -m stream.tools.train_model_scores
+# Train BPR cho Gold và Speed
+docker compose exec airflow-scheduler airflow dags trigger music_gold_bpr_daily
+# Train ALS cho Speed
+docker compose exec airflow-scheduler airflow dags trigger music_speed_models_daily
 ```
 
 Chi tiết: `docs/speed-layer.md` (speed layer, replay, Kafka chung), `docs/recommendation-current.md` (công thức gợi ý, phạt, đánh giá).
@@ -156,6 +190,7 @@ Chi tiết: `docs/speed-layer.md` (speed layer, replay, Kafka chung), `docs/reco
 common/              Hợp đồng dữ liệu dùng chung: ids, bronze_event, fact_listen, nạp .env (env.py)
 batch/               Pipeline Batch: bronze (producer, consumer), silver (Delta Lake), gold (Spark/Parquet),
                      datalake (MinIO client), airflow_tasks (tác vụ Airflow)
+airflow/dags/        Lịch batch, train mô hình và đồng bộ embedding
 stream/              Pipeline Speed: processing (Spark & lõi pipeline), storage (Redis, HBase),
                      producer (replay & legacy), metadata (legacy), bootstrap, tools
 api/                 Điểm khởi chạy API đọc kết quả Batch Gold từ MinIO

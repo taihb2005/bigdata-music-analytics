@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -9,6 +10,8 @@ from urllib.request import Request, urlopen
 import altair as alt
 import pandas as pd
 import streamlit as st
+
+from ui.components import card, page_header, table as show_table, user_select
 
 
 KINDS = {"Bài hát": "tracks", "Nghệ sĩ": "artists", "Album": "albums"}
@@ -24,12 +27,40 @@ EVENT_COLUMNS = {
 }
 
 
-def show_table(items, columns, empty_message):
-    if not items:
-        st.info(empty_message)
-        return
-    frame = pd.DataFrame(items).reindex(columns=list(columns)).rename(columns=columns)
-    st.dataframe(frame, hide_index=True, use_container_width=True)
+USERS_TTL_SECONDS = 300
+
+
+def load_users(base, get_json):
+    """Danh sách user từ API, giữ trong phiên vài phút; lỗi thì không giữ để lần sau thử lại."""
+    cached = st.session_state.get("speed_users")
+    if cached and cached[0] == base and time.time() - cached[1] < USERS_TTL_SECONDS:
+        return cached[2], None
+    data, error = get_json(base, "users", {"limit": 5000}, timeout=4)
+    if error:
+        return [], error
+    st.session_state.speed_users = base, time.time(), data["users"]
+    return data["users"], None
+
+
+def user_label(user):
+    models = "/".join(model.upper() for model in user.get("models", []))
+    return f"{user['username']} · {user['plays']:,} lượt" + (f" · có {models}" if models else "")
+
+
+def pick_user(column, base, get_json, key, only_models=False):
+    """Ô chọn user có tìm kiếm; vẫn cho gõ tên không có trong danh sách."""
+    users, error = load_users(base, get_json)
+    if only_models:
+        users = [user for user in users if user.get("models")]
+    by_name = {user["username"]: user for user in users}
+    choice = user_select(
+        column, list(by_name), key,
+        label_of=lambda name: user_label(by_name[name]) if name in by_name else name,
+        help=f"{len(by_name):,} user, sắp theo số lượt nghe trong Redis; gõ vài chữ để lọc.",
+    )
+    if error:
+        column.caption(f"Chưa tải được danh sách user ({error}); vẫn gõ tên được.")
+    return choice
 
 
 def ranking_chart(items, kind, *, compact=False):
@@ -80,7 +111,7 @@ def ranking_chart(items, kind, *, compact=False):
 
 
 def trending(base, get_json):
-    with st.form("speed_trending_form"):
+    with card("controls_speed_trending"), st.form("speed_trending_form", border=False):
         left, middle, right = st.columns(3)
         kind = left.selectbox("Xếp hạng theo", list(KINDS))
         window = middle.selectbox("Cửa sổ thời gian", list(WINDOWS))
@@ -112,16 +143,16 @@ def trending(base, get_json):
 
 
 def listener(base, get_json):
-    with st.form("speed_listener_form"):
-        left, right = st.columns([2, 1])
-        username = left.text_input("Tên người dùng Last.fm", max_chars=100).strip()
+    with card("controls_speed_listener"), st.form("speed_listener_form", border=False):
+        left, right = st.columns([3, 1])
+        username = pick_user(left, base, get_json, "speed_listener_user")
         recent = right.selectbox("Số lượt nghe gần nhất", [10, 20, 50], index=1)
-        include_events = st.checkbox("Xem sự kiện lưu trong HBase")
-        submitted = st.form_submit_button("Xem thống kê người nghe", type="primary")
+        include_events = st.checkbox("Kèm sự kiện lưu trong HBase")
+        submitted = st.form_submit_button("Xem người nghe", type="primary")
     if submitted:
         st.session_state.pop("speed_listener", None)
         if not username:
-            st.info("Nhập tên người dùng Last.fm.")
+            st.info("Chọn hoặc gõ tên người dùng Last.fm.")
             return
         path = f"users/{quote(username, safe='')}"
         data, error = get_json(base, f"{path}/analytics", {"top": 10, "recent": recent}, timeout=4)
@@ -137,26 +168,29 @@ def listener(base, get_json):
         st.warning(error)
     else:
         summary = data["summary"]
-        cols = st.columns(3)
-        cols[0].metric("Lượt nghe gần đây", f"{int(summary.get('play_count') or 0):,}")
-        cols[1].metric("Lượt yêu thích", f"{int(summary.get('loved_count') or 0):,}")
-        cols[2].metric("Thời lượng có ghi nhận", f"{int(summary.get('listening_ms') or 0) / 60_000:,.1f} phút")
         if description := data.get("scope", {}).get("description"):
             st.caption(description)
-        for kind, category in KINDS.items():
-            with st.container(key=f"speed_chart_{category}", border=True):
+        with st.container(key="metrics_speed_listener"):
+            cols = st.columns(3)
+            cols[0].metric("Lượt nghe gần đây", f"{int(summary.get('play_count') or 0):,}")
+            cols[1].metric("Lượt yêu thích", f"{int(summary.get('loved_count') or 0):,}")
+            cols[2].metric("Thời lượng có ghi nhận", f"{int(summary.get('listening_ms') or 0) / 60_000:,.1f} phút")
+        for column, (kind, category) in zip(st.columns(3), KINDS.items()):
+            with column.container(key=f"speed_chart_{category}", border=True):
                 st.subheader(f"Top {kind.lower()}")
                 items = data[f"top_{category}"]
                 if not items:
                     st.info("Chưa có dữ liệu.")
                     continue
-                ranking_chart(items, kind)
+                ranking_chart(items, kind, compact=True)
                 with st.expander("Xem số liệu"):
                     show_table(items, {"name": kind, "plays": "Lượt nghe"}, "Chưa có dữ liệu.")
-        st.subheader("Lượt nghe gần nhất")
-        show_table(data["recent"], EVENT_COLUMNS, "Người nghe này chưa có lượt nghe gần đây.")
+        with card("speed_recent"):
+            st.subheader("Lượt nghe gần nhất")
+            show_table(data["recent"], EVENT_COLUMNS, "Người nghe này chưa có lượt nghe gần đây.")
     if include_events:
-        with st.expander("Sự kiện trong HBase"):
+        with card("speed_hbase"):
+            st.subheader("Sự kiện trong HBase")
             if events_error:
                 st.warning(events_error)
             else:
@@ -165,17 +199,20 @@ def listener(base, get_json):
 
 def recommendations(base, get_json):
     modes = {"BPR rerank": "bpr", "ALS rerank": "als", "Chỉ realtime": "realtime"}
-    with st.form("speed_recommendations_form"):
-        left, right, mode_column = st.columns([3, 1, 2])
-        username = left.text_input("Tên người dùng Last.fm", max_chars=100).strip()
-        limit = right.selectbox("Số bài gợi ý", [5, 10, 20, 50], index=1)
-        mode_label = mode_column.selectbox("Cách xếp hạng", list(modes))
-        submitted = st.form_submit_button("Xem gợi ý", type="primary")
+    with card("controls_speed_recommendations"):
+        with st.form("speed_recommendations_form", border=False):
+            left, mode_column, right = st.columns([3, 2, 1])
+            username = pick_user(left, base, get_json, "speed_recommendations_user",
+                                 only_models=st.session_state.get("speed_users_with_models", False))
+            mode_label = mode_column.selectbox("Cách xếp hạng", list(modes))
+            limit = right.selectbox("Số bài", [5, 10, 20, 50], index=1)
+            submitted = st.form_submit_button("Xem gợi ý", type="primary")
+        st.toggle("Chỉ liệt kê user đã có điểm ALS/BPR", key="speed_users_with_models")
     if submitted:
         st.session_state.pop("speed_recommendations", None)
         st.session_state.pop("speed_click_comparison", None)
         if not username:
-            st.info("Nhập tên người dùng Last.fm.")
+            st.info("Chọn hoặc gõ tên người dùng Last.fm.")
             return
         params = {"k": limit, "record": 0, "mode": modes[mode_label]}
         data, error = get_json(
@@ -190,6 +227,11 @@ def recommendations(base, get_json):
     if error:
         st.warning(error)
         return
+    with card("speed_recommendations"):
+        recommendation_results(base, get_json, username, data, limit)
+
+
+def recommendation_results(base, get_json, username, data, limit):
     st.subheader(f"Gợi ý cho {username}")
     active_params = st.session_state.get("speed_recommendation_params", {"k": limit, "record": 0})
     active_mode = active_params.get("mode")
@@ -207,12 +249,12 @@ def recommendations(base, get_json):
             st.caption(f"{comparison['skipped']} bài đứng trên bị tính là bỏ qua và bị giảm nhẹ điểm.")
         show_table(
             comparison["rows"],
-            {"stage": "Thời điểm", "rank": "Thứ hạng", "score": "Điểm cuối"},
+            {"stage": "Thời điểm", "rank": "Hạng", "score": "Điểm"},
             "",
         )
         st.caption("Danh sách bên dưới đã được tải lại từ API sau khi bấm nghe.")
     items = [dict(item, rank=rank) for rank, item in enumerate(data["items"], start=1)]
-    columns = {"rank": "Hạng", "track": "Bài hát", "artist": "Nghệ sĩ", "album": "Album", "score": "Điểm cuối"}
+    columns = {"rank": "Hạng", "track": "Bài hát", "artist": "Nghệ sĩ", "album": "Album", "score": "Điểm"}
     if any(item.get("penalty") or item.get("skip_penalty") for item in items):
         for item in items:
             item["penalty_label"] = " · ".join(
@@ -229,14 +271,15 @@ def recommendations(base, get_json):
     if not items:
         return
     by_id = {item["track_id"]: item for item in items}
-    selected_id = st.selectbox(
-        "Chọn bài để nghe", list(by_id),
+    pick, action = st.columns([4, 1], vertical_alignment="bottom")
+    selected_id = pick.selectbox(
+        "Thử bấm nghe một bài (ghi nhận như user vừa nghe)", list(by_id),
         format_func=lambda track_id: (
             f"#{by_id[track_id]['rank']} · {by_id[track_id]['track']} — {by_id[track_id]['artist']}"
         ),
         key=f"speed_click_track_{username}",
     )
-    if st.button("Bấm nghe", icon=":material/play_arrow:", type="primary"):
+    if action.button("Bấm nghe", icon=":material/play_arrow:", type="primary", use_container_width=True):
         selected = by_id[selected_id]
         path = f"users/{quote(username, safe='')}/recommendations"
         request = Request(
@@ -276,8 +319,15 @@ def speed_dashboard(base, get_json):
         for key in ("speed_trending", "speed_listener", "speed_recommendations", "speed_click_comparison", "speed_recommendation_params"):
             st.session_state.pop(key, None)
         st.session_state.speed_api = base
+    page_header(
+        "speed", "Nghe nhạc thời gian thực",
+        "Kafka → Spark Streaming → Redis/HBase, cập nhật sau vài giây. Gợi ý xếp lại theo điểm ALS/BPR "
+        "kéo từ batch lúc 09:30 hằng ngày.",
+    )
     with st.container(key="speed_sections"):
-        trending_tab, listener_tab, recommendations_tab = st.tabs(["Thịnh hành", "Người nghe", "Gợi ý"])
+        trending_tab, listener_tab, recommendations_tab = st.tabs(
+            [":material/trending_up: Thịnh hành", ":material/person: Người nghe", ":material/recommend: Gợi ý"],
+        )
     with trending_tab:
         trending(base, get_json)
     with listener_tab:

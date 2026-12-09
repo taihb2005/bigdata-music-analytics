@@ -49,7 +49,7 @@ def inspect_silver_table_source(
             "version": int(delta.history(1).first()["version"]),
             "id": delta.detail().first()["id"],
         }
-    except Exception as exc: 
+    except Exception as exc:
         logger.info("Skipping Silver table %s (%s): %s", table_name, table_path, exc)
         return None
 

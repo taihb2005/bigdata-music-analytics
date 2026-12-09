@@ -5,7 +5,7 @@ import importlib.util
 import json
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from stream.common.bronze_event import bronze_event_id, event_username, is_bronze_event
@@ -89,6 +89,36 @@ class ProducerRunsReplayTests(unittest.TestCase):
             self.assertEqual(len(list(iter_events(root, limit=5))), 5)
             self.assertEqual(shift_to_now_offset(root, now=NOW + 100),
                              NOW + 100 - int(events[-1]["scrobble_event"]["date"]["uts"]))
+
+
+class LiveReplayTests(unittest.TestCase):
+    def test_last_minutes_keeps_tail_sorted(self) -> None:
+        from stream.producer.replay_scrobbles import last_minutes
+
+        events = generate(users=3, events=40, days=1, seed=3, end_ts=NOW)
+        tail = last_minutes(list(reversed(events)), 120)
+        uts = [int(e["scrobble_event"]["date"]["uts"]) for e in tail]
+        last = max(int(e["scrobble_event"]["date"]["uts"]) for e in events)
+        self.assertEqual(uts, sorted(uts))
+        self.assertTrue(tail and all(value > last - 7200 for value in uts))
+        self.assertEqual(len(last_minutes(events, 0)), len(events))
+
+    def test_live_schedule_listen_time_equals_send_time_and_not_late(self) -> None:
+        from stream.processing.pipeline import event_delay_seconds
+        from stream.producer.replay_scrobbles import last_minutes, live_schedule
+
+        events = last_minutes(generate(users=3, events=40, days=1, seed=3, end_ts=NOW), 0)
+        start = NOW + 5000
+        schedule = list(live_schedule(events, start, speed=2))
+        first = int(events[0]["scrobble_event"]["date"]["uts"])
+        self.assertEqual(schedule[0][2], start)
+        for event, offset, send_at in schedule:
+            uts = int(event["scrobble_event"]["date"]["uts"])
+            self.assertAlmostEqual(send_at, start + (uts - first) / 2)
+            moved = prepare_event(event, offset)
+            self.assertEqual(int(moved["scrobble_event"]["date"]["uts"]), int(send_at))
+            moved["ingested_at"] = datetime.fromtimestamp(send_at, tz=timezone.utc).isoformat()
+            self.assertEqual(event_delay_seconds(moved), 0)
 
 
 class BronzeReplayTests(unittest.TestCase):

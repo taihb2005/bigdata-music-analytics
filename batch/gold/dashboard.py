@@ -352,6 +352,25 @@ def show_genre_report(base, table, params, data, frame, offset, size):
             st.graphviz_chart("graph { " + style + " ".join(edges) + " }")
 
 
+def recommendation_dashboard(base):
+    algorithm = st.radio("Mô hình", ["ALS", "BPR"], horizontal=True)
+    user_id = st.text_input("ID người nghe", key="rec_user_id").strip()
+    if not user_id:
+        return
+    data, error = get_json(base, "batch/gold/recommendations/user_recommendations",
+                           {"algorithm": algorithm.lower(), "user_id": user_id, "limit": 1000})
+    if error:
+        st.warning(error)
+        return
+    if not data["rows"]:
+        st.info(f"Chưa có gợi ý {algorithm} cho người nghe này.")
+        return
+    frame = pd.DataFrame(data["rows"]).sort_values("rank")
+    st.dataframe(frame[["rank", "track_name", "artist_name"]].rename(columns={
+        "rank": "Hạng", "track_name": "Tên bài hát", "artist_name": "Nghệ sĩ",
+    }), hide_index=True)
+
+
 def gold_dashboard(base):
     with st.container(key="gold_header", border=True):
         heading, action = st.columns([4, 1], vertical_alignment="center")
