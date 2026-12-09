@@ -5,7 +5,6 @@ services:
   kafka:
     profiles: ["batch", "stream", "legacy", "all"]
     image: apache/kafka:latest
-    container_name: kafka_container
     hostname: kafka
     restart: unless-stopped
     mem_limit: ${KAFKA_MEM_LIMIT:-768m}
@@ -47,7 +46,6 @@ services:
   minio:
     profiles: ["batch", "gold", "all"]
     image: taihb2005/minio:1.0.0
-    container_name: datalake
     hostname: minio
     restart: unless-stopped
     mem_limit: ${MINIO_MEM_LIMIT:-384m}
@@ -67,11 +65,10 @@ services:
   redis:
     profiles: ["batch", "stream", "legacy", "all"]
     image: redis:8.2-alpine
-    container_name: redis
     restart: always
     mem_limit: ${REDIS_MEM_LIMIT:-384m}
     ports:
-      - "6379:6379"
+      - "${HOST_BIND_IP:-127.0.0.1}:${CELERY_REDIS_HOST_PORT:-${REDIS_PORT:-6379}}:6379"
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Đặt REDIS_PASSWORD trong file .env}
     command:
