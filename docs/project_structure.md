@@ -107,8 +107,8 @@ Thực hiện thu thập định kỳ theo cửa sổ giờ, lưu trữ bất bi
   * `catalog.py`, `parquet.py`: Xuất kết quả dưới dạng Parquet bất biến lên MinIO (`s3a://gold/batch_analysis/<run_id>/`) và công bố `_manifest.json` chỉ khi toàn bộ bảng đã ghi hoàn tất.
   * `api.py`: HTTP server nhẹ đọc trực tiếp các trang Parquet của lần xuất Gold hoàn tất mới nhất.
   * `dashboard.py`: Giao diện Streamlit chuyên biệt trực quan hóa các bảng và biểu đồ nhiệt (7 × 24) của tầng Gold.
-* **`airflow/dags/`** chứa lịch thu thập, xử lý Silver/Gold, train ALS/BPR cho speed và đồng bộ embedding.
-  * `music_speed_models_daily` gọi `batch/gold/recommendation/job.py`. `music_track_embeddings_hourly` gọi `batch/embeddings.py`.
+* **`airflow/dags/`** chứa lịch thu thập, xử lý Silver/Gold và train ALS/BPR cho speed.
+  * `music_speed_models_daily` gọi `batch/gold/recommendation/job.py`.
 * **`batch/datalake/`** (`storage.py`): Wrapper thống nhất thao tác upload/download/list trên MinIO S3, ổ đĩa local và bộ nhớ giả lập cho unit test.
 * **`batch/common/`**: Chứa `config.py` (quản lý cấu hình tập trung từ biến môi trường và CLI), `ids.py` (chuẩn hóa tên & sinh khóa thực thể) và `fact_listen.py` (ánh xạ dòng sự kiện phẳng).
 

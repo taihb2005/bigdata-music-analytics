@@ -192,10 +192,9 @@ class AirflowTaskFunctionsTests(unittest.TestCase):
 
 
 class AirflowDagDefinitionsTests(unittest.TestCase):
-    def test_speed_models_and_embeddings_keep_their_schedules(self):
+    def test_speed_models_and_gold_bpr_keep_their_schedules(self):
         cases = (
             ("music_speed_models_daily", "0 9 * * *", "Asia/Ho_Chi_Minh", "train_speed_models", "gold"),
-            ("music_track_embeddings_hourly", "45 * * * *", "UTC", "sync_track_embeddings", "default"),
             ("music_gold_bpr_daily", "45 0 * * *", "Asia/Ho_Chi_Minh", "publish_bpr", "default"),
         )
         for dag_id, schedule, timezone, task_id, queue in cases:

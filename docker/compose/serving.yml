@@ -52,7 +52,7 @@ services:
       SPEED_API_URL: ${SPEED_API_URL:-http://speed-api:8000}
       DASHBOARD_DEFAULT_VIEW: ${DASHBOARD_DEFAULT_VIEW:-}
     ports:
-      - "${HOST_BIND_IP:-127.0.0.1}:${DASHBOARD_PORT:-8501}:8501"
+      - "8501:8501"
     depends_on:
       - api
     restart: unless-stopped
