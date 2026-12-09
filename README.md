@@ -69,7 +69,7 @@ Profile này khởi động Airflow, PostgreSQL, các worker và Ollama. Khi thi
 docker compose --profile batch up -d --build
 ```
 
-Mở Airflow ở `http://localhost:8082` và đăng nhập bằng `AIRFLOW_ADMIN_USER` và `AIRFLOW_ADMIN_PASSWORD` trong `.env`. Bật DAG `music_batch_hourly` để tạo dữ liệu Silver và `music_gold_als_daily` nếu cần kết quả Spark ALS lúc 00:45 giờ Việt Nam. Hai DAG thay Celery Beat được bật khi tạo lần đầu.
+Mở Airflow ở `http://localhost:8082` và đăng nhập bằng `AIRFLOW_ADMIN_USER` và `AIRFLOW_ADMIN_PASSWORD` trong `.env`. Bật DAG `music_batch_hourly` để tạo dữ liệu Silver và `music_gold_als_daily` nếu cần kết quả Spark ALS lúc 00:45 giờ Việt Nam. DAG `music_speed_models_daily` tự bật khi tạo lần đầu.
 
 DAG `music_gold_bpr_daily` tự bật khi tạo lần đầu và chạy lúc 00:45 giờ Việt Nam trên
 `airflow-worker`. ALS chạy trên `airflow-spark-worker`. Để xuất BPR ngay, chọn
@@ -87,17 +87,6 @@ Nếu Redis lỗi sau khi Gold đã ghi xong, Airflow retry sẽ nạp lại đi
 Trên dashboard batch, chọn **Gợi ý bài hát**, chọn **ALS** hoặc **BPR** rồi nhập ID người nghe.
 API tương ứng là `GET /batch/gold/recommendations/user_recommendations?algorithm=bpr&user_id=<id>`.
 Bỏ `algorithm` để đọc ALS.
-
-Ở phút 45 mỗi giờ, DAG `music_track_embeddings_hourly` chạy trên `airflow-worker`. Worker đọc
-`dim_track` và `dim_artist` tại `SILVER_BASE_PATH`, lấy tên gốc và tối đa 5 tag của bài (dùng tag
-của nghệ sĩ khi bài thiếu tag). Lần đầu có dữ liệu, Ollama tự tải `nomic-embed-text:v1.5`.
-Các lần sau chỉ gửi lại bài có nội dung đầu vào thay đổi hoặc chưa có trong đầu ra.
-
-Vector 768 chiều được lưu trên máy host ở `data/embeddings/nomic_v15/part-*.parquet`.
-Mỗi dòng gồm `track_id`, `model`, `input_hash` (SHA-256 của văn bản UTF-8 gửi Ollama) và
-`embedding`. Cache notebook cũ chỉ có ID và vector, có thể đã dùng thêm mô tả bài hát.
-Lần chạy đầu của worker tạo bộ vector từ nội dung Silver hiện tại. Theo dõi tiến độ bằng
-log của tác vụ `sync_track_embeddings` trong Airflow.
 
 ### D. Bật toàn bộ hệ thống Lambda (Batch + Stream + Gold + Serving)
 ```powershell
