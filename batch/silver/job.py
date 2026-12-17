@@ -11,7 +11,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from filelock import FileLock
+from common.locks import distributed_lock
 
 from batch.common.config import BatchSilverConfig
 from batch.datalake.storage import MinioStorageClient, StorageClient
@@ -156,10 +156,12 @@ class BronzeToSilverJob:
                 reprocess_all=reprocess_all,
             )
 
-        self.config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = FileLock(str(self.config.lock_file_path), timeout=60)
-
-        with lock:
+        with distributed_lock(
+            "silver_job",
+            fallback_path=self.config.lock_file_path,
+            timeout=1800,
+            blocking_timeout=60,
+        ):
             # Đảm bảo toàn bộ bảng Delta đã được khởi tạo
             self.delta.ensure_all_tables()
 

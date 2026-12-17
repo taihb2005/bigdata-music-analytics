@@ -11,21 +11,23 @@ services:
     mem_limit: ${KAFKA_MEM_LIMIT:-768m}
     memswap_limit: ${KAFKA_MEM_LIMIT:-768m}
     ports:
-      - "9092:9092"
+      - "${KAFKA_BIND_IP:-0.0.0.0}:${KAFKA_EXTERNAL_PORT:-9092}:9092"
+      - "${HOST_BIND_IP:-127.0.0.1}:${KAFKA_CONTROLLER_PORT:-9093}:9093"
     expose:
       - "9094"
     environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
       KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms256m -Xmx512m}
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: INTERNAL://0.0.0.0:9094,EXTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9094,EXTERNAL://kafka:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9094,EXTERNAL://${KAFKA_EXTERNAL_HOST:-100.72.238.14}:${KAFKA_EXTERNAL_PORT:-9092}
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_INTER_BROKER_LISTENER_NAME: ${KAFKA_INTER_BROKER_LISTENER:-INTERNAL}
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_DIRS: /var/lib/kafka/data
@@ -52,8 +54,8 @@ services:
     restart: unless-stopped
     mem_limit: ${MINIO_MEM_LIMIT:-384m}
     ports:
-      - "19000:9000"
-      - "19001:9001"
+      - "${HOST_BIND_IP:-0.0.0.0}:${MINIO_EXTERNAL_PORT:-19000}:9000"
+      - "${HOST_BIND_IP:-0.0.0.0}:${MINIO_CONSOLE_EXTERNAL_PORT:-19001}:9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
@@ -80,7 +82,6 @@ services:
     stdin_open: true
     tty: true
 
-
   redis:
     profiles: ["batch", "stream", "legacy", "all"]
     image: redis:8.2-alpine
@@ -100,6 +101,10 @@ services:
       - noeviction
       - --save
       - "300 10"
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
       - --dir
       - /data
     volumes:
@@ -141,12 +146,20 @@ services:
       - noeviction
       - --save
       - "300 10"
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
       - --dir
       - /data
     volumes:
       - redis_speed_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      test:
+        [
+          "CMD-SHELL",
+          'redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG',
+        ]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -163,8 +176,8 @@ services:
     environment:
       HBASE_HEAPSIZE: ${HBASE_HEAPSIZE:-512}
     ports:
-      - "16010:16010"
-      - "9090:9090"
+      - "${HOST_BIND_IP:-0.0.0.0}:16010:16010"
+      - "${HOST_BIND_IP:-0.0.0.0}:9090:9090"
       # Không mở REST 8080 ra host: code chỉ dùng Thrift 9090, mà 8080 hay bị Apache/XAMPP/Tomcat chiếm.
     volumes:
       - hbase_data_v2:/hbase-data

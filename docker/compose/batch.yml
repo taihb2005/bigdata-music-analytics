@@ -10,6 +10,8 @@ services:
       POSTGRES_USER: music_bpr
       POSTGRES_DB: music_bpr
       POSTGRES_PASSWORD: ${BPR_POSTGRES_PASSWORD}
+    ports:
+      - "${HOST_BIND_IP:-127.0.0.1}:${BPR_POSTGRES_PORT:-5433}:5432"
     volumes:
       - bpr_pgdata:/var/lib/postgresql/data
     healthcheck:

@@ -1,0 +1,19 @@
+services:
+  jupyter-spark:
+    profiles: ["batch", "tools"]
+    image: quay.io/jupyter/pyspark-notebook:spark-3.5.3
+    container_name: jupyter-spark
+    build:
+      context: .
+    ports:
+      - "8888:8888"
+      - "4040:4040" # Spark UI để theo dõi job
+    volumes:
+      - ./notebooks:/home/jovyan/work
+      - ./ivy2:/home/jovyan/.ivy2
+    environment:
+      - JUPYTER_TOKEN=admin123
+      - PYSPARK_PYTHON=python3
+    command: >
+      bash -c "pip install --no-cache-dir delta-spark==3.3.3 deltalake boto3 &&
+      start-notebook.py --IdentityProvider.token='admin123'"

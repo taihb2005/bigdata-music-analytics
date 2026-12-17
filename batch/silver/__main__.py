@@ -11,7 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from filelock import FileLock
+from common.locks import distributed_lock
 
 from batch.common.config import BatchSilverConfig
 from batch.common.spark import stop_all_sessions
@@ -159,8 +159,12 @@ def main() -> None:
             stop_all_sessions(shutdown_jvm=True)
 
     if args.command == "push-minio":
-        config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(config.lock_file_path), timeout=60):
+        with distributed_lock(
+            "silver_job",
+            fallback_path=config.lock_file_path,
+            timeout=1800,
+            blocking_timeout=60,
+        ):
             sync_report = push_local_silver_to_minio(
                 config,
                 include_quality=config.push_include_quality,
@@ -172,9 +176,13 @@ def main() -> None:
 
     if args.command == "vacuum":
         stop_all_sessions(shutdown_jvm=True)
-        config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with FileLock(str(config.lock_file_path), timeout=60):
+            with distributed_lock(
+                "silver_job",
+                fallback_path=config.lock_file_path,
+                timeout=1800,
+                blocking_timeout=60,
+            ):
                 vacuum_report = DeltaLakeManager(config).vacuum_silver_tables(
                     retention_hours=config.vacuum_retention_hours,
                     dry_run=bool(args.dry_run),

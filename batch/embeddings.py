@@ -13,7 +13,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import requests
 from deltalake.exceptions import TableNotFoundError
-from filelock import FileLock, Timeout
+from filelock import Timeout
+from common.locks import LockTimeoutError, distributed_lock
 
 from batch.common.config import MinioConfig
 from batch.gold.recommendation.interactions import delta_storage_options, read_silver_table
@@ -103,23 +104,24 @@ def update_shard(path, prompts, session, url):
 def sync_track_embeddings(silver_path, output_dir, ollama_url):
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    lock = FileLock(output / ".sync.lock")
     try:
-        lock.acquire(timeout=0)
-    except Timeout:
+        with distributed_lock(
+            "track_embeddings",
+            fallback_path=output / ".sync.lock",
+            timeout=1800,
+            blocking_timeout=0,
+        ):
+            try:
+                shards = catalog_shards(silver_path)
+            except TableNotFoundError:
+                return {"status": "waiting_for_silver", "embedded": 0}
+            embedded = 0
+            with requests.Session() as session:
+                for shard, prompts in sorted(shards.items()):
+                    embedded += update_shard(output / f"part-{shard}.parquet", prompts, session, ollama_url.rstrip("/"))
+            return {"status": "ok", "tracks": sum(map(len, shards.values())), "embedded": embedded}
+    except (Timeout, LockTimeoutError, TimeoutError):
         return {"status": "already_running", "embedded": 0}
-    try:
-        try:
-            shards = catalog_shards(silver_path)
-        except TableNotFoundError:
-            return {"status": "waiting_for_silver", "embedded": 0}
-        embedded = 0
-        with requests.Session() as session:
-            for shard, prompts in sorted(shards.items()):
-                embedded += update_shard(output / f"part-{shard}.parquet", prompts, session, ollama_url.rstrip("/"))
-        return {"status": "ok", "tracks": sum(map(len, shards.values())), "embedded": embedded}
-    finally:
-        lock.release()
 
 
 def run_from_env():

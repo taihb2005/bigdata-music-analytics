@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 
 import psycopg
 import pyarrow as pa
@@ -89,8 +90,14 @@ def refresh_bpr_recommendations(run_epoch: int, top_n=None):
         with threadpool_limits(limits=1, user_api="blas"):
             export = train_and_export_model("bpr", run_epoch, top_n)
         scores_object = export.scores_object
-        with psycopg.connect(host=require_env("BPR_POSTGRES_HOST"), dbname="music_bpr", user="music_bpr",
-                             password=require_env("BPR_POSTGRES_PASSWORD"), connect_timeout=15) as conn:
+        with psycopg.connect(
+            host=require_env("BPR_POSTGRES_HOST"),
+            port=int(os.getenv("BPR_POSTGRES_PORT", "5432")),
+            dbname="music_bpr",
+            user="music_bpr",
+            password=require_env("BPR_POSTGRES_PASSWORD"),
+            connect_timeout=15,
+        ) as conn:
             digest = save_factors(conn, export.model, export.interactions)
         started = datetime.fromtimestamp(run_epoch, timezone.utc)
         run_id = started.strftime("%Y%m%dT%H%M%S%fZ_") + digest[:8]

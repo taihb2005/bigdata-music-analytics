@@ -1,0 +1,372 @@
+# ==============================================================================
+# Node 2 Scale-Out Stack (chạy trên máy Windows mở rộng, giữ nguyên nguồn dữ liệu trên Node 1)
+#
+# Khởi động qua file gốc:
+#   docker compose -f docker-compose.node2.yml --profile all up -d --build
+#   docker compose -f docker-compose.node2.yml --profile kafka up -d
+#   docker compose -f docker-compose.node2.yml --profile backup-minio up -d
+#   docker compose -f docker-compose.node2.yml --profile backup run --rm backup-runner
+# ==============================================================================
+services:
+  kafka-2:
+    profiles: ["kafka", "batch", "stream", "all"]
+    image: apache/kafka:latest
+    container_name: kafka_node2
+    hostname: kafka-2
+    restart: unless-stopped
+    mem_limit: ${KAFKA_MEM_LIMIT:-768m}
+    memswap_limit: ${KAFKA_MEM_LIMIT:-768m}
+    ports:
+      - "${NODE2_BIND_IP:-0.0.0.0}:${KAFKA_NODE2_EXTERNAL_PORT:-9092}:9092"
+      - "${NODE2_BIND_IP:-0.0.0.0}:${KAFKA_NODE2_INTERNAL_PORT:-19094}:9094"
+    environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:?Lấy cluster.id từ Node 1 qua /var/lib/kafka/data/meta.properties}
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms256m -Xmx512m}
+      KAFKA_NODE_ID: ${KAFKA_NODE2_ID:-2}
+      KAFKA_PROCESS_ROLES: broker
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9094,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://${NODE2_HOST:?Đặt IP Tailscale/LAN của Node 2}:${KAFKA_NODE2_INTERNAL_PORT:-19094},EXTERNAL://${NODE2_HOST}:${KAFKA_NODE2_EXTERNAL_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: EXTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@${NODE1_HOST:?Đặt IP Tailscale/LAN của Node 1}:${KAFKA_CONTROLLER_PORT:-9093}
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-2}
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-2}
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_node2_data:/var/lib/kafka/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1",
+        ]
+      interval: 10s
+      timeout: 15s
+      retries: 12
+      start_period: 20s
+    networks:
+      - music-node2-net
+
+  embedding-ollama-2:
+    profiles: ["batch", "all"]
+    image: ollama/ollama:latest
+    container_name: embedding_ollama_node2
+    restart: unless-stopped
+    volumes:
+      - ollama_node2_models:/root/.ollama
+    networks:
+      - music-node2-net
+
+  airflow-worker-2:
+    profiles: ["batch", "all"]
+    image: music-airflow:local
+    build:
+      context: .
+      dockerfile: docker/airflow.Dockerfile
+    container_name: airflow_worker_node2
+    hostname: ${NODE2_AIRFLOW_WORKER_HOSTNAME:-airflow-worker-node2}
+    working_dir: /opt/airflow
+    env_file:
+      - .env
+    command:
+      - celery
+      - worker
+      - -q
+      - default,ingestion
+      - --concurrency
+      - ${AIRFLOW_WORKER_CONCURRENCY:-2}
+    environment:
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+      AIRFLOW__CORE__HOSTNAME_CALLABLE: socket.gethostname
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://${NODE1_HOST}:${AIRFLOW_PORT:-8082}/execution/
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Set AIRFLOW_JWT_SECRET in .env}
+      AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY:?Set AIRFLOW_API_SECRET_KEY in .env}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env}:${AIRFLOW_POSTGRES_PASSWORD:?Set AIRFLOW_POSTGRES_PASSWORD in .env}@${NODE1_HOST}:${AIRFLOW_POSTGRES_PORT:-5432}/${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://${AIRFLOW_POSTGRES_USER}:${AIRFLOW_POSTGRES_PASSWORD}@${NODE1_HOST}:${AIRFLOW_POSTGRES_PORT:-5432}/${AIRFLOW_POSTGRES_DB}
+      AIRFLOW__CELERY__BROKER_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@${NODE1_HOST}:${CELERY_REDIS_HOST_PORT:-${REDIS_PORT:-6379}}/0
+      REDIS_LOCK_URL: redis://:${REDIS_PASSWORD}@${NODE1_HOST}:${CELERY_REDIS_HOST_PORT:-${REDIS_PORT:-6379}}/1
+      LOCK_BACKEND: ${LOCK_BACKEND:-redis}
+      LOCK_FALLBACK_TO_FILE: ${LOCK_FALLBACK_TO_FILE:-false}
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: UTC
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      KAFKA_BOOTSTRAP_SERVERS: ${NODE1_HOST}:${KAFKA_EXTERNAL_PORT:-9092},${NODE2_HOST}:${KAFKA_NODE2_EXTERNAL_PORT:-9092}
+      MINIO_ENDPOINT: ${NODE1_HOST}:${MINIO_EXTERNAL_PORT:-19000}
+      BPR_POSTGRES_HOST: ${NODE1_HOST}
+      BPR_POSTGRES_PORT: ${BPR_POSTGRES_PORT:-5433}
+      SPEED_REDIS_URL: redis://:${REDIS_PASSWORD}@${NODE1_HOST}:${REDIS_SPEED_HOST_PORT:-6380}/0
+      EMBEDDING_OLLAMA_URL: ${EMBEDDING_OLLAMA_URL:-http://embedding-ollama-2:11434}
+      DUMB_INIT_SETSID: "0"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/config:/opt/airflow/config
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./common:/opt/airflow/app/common:ro
+      - ./batch:/opt/airflow/app/batch:ro
+      - ./stream:/opt/airflow/app/stream:ro
+      - ./scripts:/opt/airflow/app/scripts:ro
+      - ./data/producer:/opt/airflow/data/producer
+      - ./data/delta:/opt/airflow/data/delta
+      - ./data/embeddings:/opt/airflow/data/embeddings
+      - ./dataset/users:/opt/airflow/app/dataset/users:ro
+    user: "${AIRFLOW_UID:-50000}:0"
+    restart: always
+    networks:
+      - music-node2-net
+
+  airflow-spark-worker-2:
+    profiles: ["batch", "all"]
+    image: music-airflow:local
+    build:
+      context: .
+      dockerfile: docker/airflow.Dockerfile
+    container_name: airflow_spark_worker_node2
+    hostname: ${NODE2_SPARK_WORKER_HOSTNAME:-airflow-spark-worker-node2}
+    working_dir: /opt/airflow
+    env_file:
+      - .env
+    command:
+      - celery
+      - worker
+      - -q
+      - silver,gold
+      - --concurrency
+      - ${SPARK_WORKER_CONCURRENCY:-1}
+    mem_limit: ${SPARK_WORKER_MEM_LIMIT:-4096m}
+    memswap_limit: ${SPARK_WORKER_MEM_LIMIT:-4096m}
+    environment:
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+      AIRFLOW__CORE__HOSTNAME_CALLABLE: socket.gethostname
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://${NODE1_HOST}:${AIRFLOW_PORT:-8082}/execution/
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Set AIRFLOW_JWT_SECRET in .env}
+      AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY:?Set AIRFLOW_API_SECRET_KEY in .env}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_POSTGRES_USER}:${AIRFLOW_POSTGRES_PASSWORD}@${NODE1_HOST}:${AIRFLOW_POSTGRES_PORT:-5432}/${AIRFLOW_POSTGRES_DB}
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://${AIRFLOW_POSTGRES_USER}:${AIRFLOW_POSTGRES_PASSWORD}@${NODE1_HOST}:${AIRFLOW_POSTGRES_PORT:-5432}/${AIRFLOW_POSTGRES_DB}
+      AIRFLOW__CELERY__BROKER_URL: redis://:${REDIS_PASSWORD}@${NODE1_HOST}:${CELERY_REDIS_HOST_PORT:-${REDIS_PORT:-6379}}/0
+      REDIS_LOCK_URL: redis://:${REDIS_PASSWORD}@${NODE1_HOST}:${CELERY_REDIS_HOST_PORT:-${REDIS_PORT:-6379}}/1
+      LOCK_BACKEND: ${LOCK_BACKEND:-redis}
+      LOCK_FALLBACK_TO_FILE: ${LOCK_FALLBACK_TO_FILE:-false}
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: UTC
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      KAFKA_BOOTSTRAP_SERVERS: ${NODE1_HOST}:${KAFKA_EXTERNAL_PORT:-9092},${NODE2_HOST}:${KAFKA_NODE2_EXTERNAL_PORT:-9092}
+      MINIO_ENDPOINT: ${NODE1_HOST}:${MINIO_EXTERNAL_PORT:-19000}
+      BPR_POSTGRES_HOST: ${NODE1_HOST}
+      BPR_POSTGRES_PORT: ${BPR_POSTGRES_PORT:-5433}
+      SPEED_REDIS_URL: redis://:${REDIS_PASSWORD}@${NODE1_HOST}:${REDIS_SPEED_HOST_PORT:-6380}/0
+      EMBEDDING_OLLAMA_URL: ${EMBEDDING_OLLAMA_URL:-http://embedding-ollama-2:11434}
+      DUMB_INIT_SETSID: "0"
+      MALLOC_ARENA_MAX: "2"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/config:/opt/airflow/config
+      - ./airflow/plugins:/opt/airflow/plugins
+      - ./common:/opt/airflow/app/common:ro
+      - ./batch:/opt/airflow/app/batch:ro
+      - ./stream:/opt/airflow/app/stream:ro
+      - ./scripts:/opt/airflow/app/scripts:ro
+      - ./data/producer:/opt/airflow/data/producer
+      - ./data/delta:/opt/airflow/data/delta
+      - ./data/embeddings:/opt/airflow/data/embeddings
+      - ./dataset/users:/opt/airflow/app/dataset/users:ro
+    user: "${AIRFLOW_UID:-50000}:0"
+    restart: always
+    networks:
+      - music-node2-net
+
+  spark-speed-layer-2:
+    profiles: ["stream", "all"]
+    image: music-spark-speed:local
+    build:
+      context: .
+      dockerfile: docker/spark.Dockerfile
+    container_name: spark_speed_layer_node2
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - ${STREAM_SPARK_MASTER:-local[2]}
+      - --driver-memory
+      - ${STREAM_SPARK_DRIVER_MEMORY:-768m}
+      - --conf
+      - spark.driver.maxResultSize=128m
+      - --conf
+      - spark.driver.extraJavaOptions=-XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:MaxDirectMemorySize=192m -XX:MaxMetaspaceSize=192m -XX:ReservedCodeCacheSize=96m
+      - --conf
+      - spark.memory.fraction=0.55
+      - --conf
+      - spark.memory.storageFraction=0.25
+      - --conf
+      - spark.sql.shuffle.partitions=2
+      - --conf
+      - spark.ui.enabled=false
+      - --conf
+      - spark.ui.showConsoleProgress=false
+      - --conf
+      - spark.jars.ivy=/tmp/.ivy2
+      - --conf
+      - spark.executorEnv.PYTHONPATH=/opt/app
+      - --packages
+      - org.apache.spark:spark-sql-kafka-0-10_2.13:4.2.0
+      - /opt/app/stream/processing/spark_speed_layer.py
+      - --bootstrap-servers
+      - ${NODE1_HOST}:${KAFKA_EXTERNAL_PORT:-9092},${NODE2_HOST}:${KAFKA_NODE2_EXTERNAL_PORT:-9092}
+      - --topic
+      - events.bronze.lastfm
+      - --starting-offsets
+      - ${SPEED_STARTING_OFFSETS:-latest}
+      - --demo-bootstrap-servers
+      - ${NODE1_HOST}:${KAFKA_EXTERNAL_PORT:-9092},${NODE2_HOST}:${KAFKA_NODE2_EXTERNAL_PORT:-9092}
+      - --demo-topic
+      - events.demo.lastfm
+      - --max-offsets-per-trigger
+      - ${STREAM_MAX_OFFSETS_PER_TRIGGER:-2000}
+      - --hbase-host
+      - ${NODE1_HOST}
+      - --redis-url
+      - redis://${NODE1_HOST}:${REDIS_SPEED_HOST_PORT:-6380}/0
+      - --checkpoint
+      - /opt/app/dataset/state/${SPEED_CHECKPOINT:-spark-speed-layer-node2-v1}
+    volumes:
+      - .:/opt/app
+    env_file:
+      - .env
+    environment:
+      PYTHONPATH: /opt/app
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      MALLOC_ARENA_MAX: "2"
+      HBASE_EVENT_TTL_DAYS: ${HBASE_EVENT_TTL_DAYS:-30}
+    restart: unless-stopped
+    mem_limit: ${STREAM_SPARK_MEM_LIMIT:-2g}
+    memswap_limit: ${STREAM_SPARK_MEM_LIMIT:-2g}
+    networks:
+      - music-node2-net
+
+  api-2:
+    profiles: ["serving", "batch", "all"]
+    image: music-api:local
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    container_name: music_api_node2
+    env_file:
+      - .env
+    environment:
+      MINIO_ENDPOINT: ${NODE1_HOST}:${MINIO_EXTERNAL_PORT:-19000}
+      REDIS_URL: redis://${NODE1_HOST}:${REDIS_SPEED_HOST_PORT:-6380}/0
+      HBASE_HOST: ${NODE1_HOST}
+    command:
+      - python
+      - -m
+      - api.server
+      - --redis-url
+      - redis://${NODE1_HOST}:${REDIS_SPEED_HOST_PORT:-6380}/0
+      - --hbase-host
+      - ${NODE1_HOST}
+    ports:
+      - "${NODE2_BIND_IP:-127.0.0.1}:${API_PORT:-8001}:8000"
+    restart: unless-stopped
+    mem_limit: ${API_MEM_LIMIT:-256m}
+    networks:
+      - music-node2-net
+
+  speed-api-2:
+    profiles: ["serving", "stream", "all"]
+    image: music-api:local
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    container_name: speed_api_node2
+    env_file:
+      - .env
+    environment:
+      MINIO_ENDPOINT: ${NODE1_HOST}:${MINIO_EXTERNAL_PORT:-19000}
+      REDIS_URL: redis://${NODE1_HOST}:${REDIS_SPEED_HOST_PORT:-6380}/0
+      HBASE_HOST: ${NODE1_HOST}
+    command:
+      - python
+      - -m
+      - stream.api.server
+      - --redis-url
+      - redis://${NODE1_HOST}:${REDIS_SPEED_HOST_PORT:-6380}/0
+      - --hbase-host
+      - ${NODE1_HOST}
+    ports:
+      - "${NODE2_BIND_IP:-127.0.0.1}:${SPEED_API_HOST_PORT:-8002}:8000"
+    restart: unless-stopped
+    mem_limit: ${API_MEM_LIMIT:-256m}
+    networks:
+      - music-node2-net
+
+  dashboard-2:
+    profiles: ["serving", "batch", "stream", "all"]
+    image: music-ui:local
+    build:
+      context: .
+      dockerfile: docker/ui.Dockerfile
+    container_name: music_dashboard_node2
+    environment:
+      MUSIC_API_URL: http://api-2:8000
+      SPEED_API_URL: http://speed-api-2:8000
+      DASHBOARD_DEFAULT_VIEW: ${DASHBOARD_DEFAULT_VIEW:-}
+    ports:
+      - "${NODE2_BIND_IP:-127.0.0.1}:${DASHBOARD_PORT:-8501}:8501"
+    depends_on:
+      api-2:
+        condition: service_started
+        required: false
+    restart: unless-stopped
+    mem_limit: ${DASHBOARD_MEM_LIMIT:-384m}
+    networks:
+      - music-node2-net
+
+  backup-minio:
+    profiles: ["backup-minio"]
+    image: taihb2005/minio:1.0.0
+    container_name: backup_minio
+    hostname: backup-minio
+    restart: unless-stopped
+    mem_limit: ${BACKUP_MINIO_MEM_LIMIT:-512m}
+    ports:
+      - "${BACKUP_MINIO_BIND_IP:-0.0.0.0}:${BACKUP_MINIO_PORT:-29000}:9000"
+      - "${BACKUP_MINIO_BIND_IP:-0.0.0.0}:${BACKUP_MINIO_CONSOLE_PORT:-29001}:9001"
+    environment:
+      MINIO_ROOT_USER: ${BACKUP_MINIO_ACCESS_KEY:-backupminio}
+      MINIO_ROOT_PASSWORD: ${BACKUP_MINIO_SECRET_KEY:-change-me-backup-min-8}
+    volumes:
+      - backup_minio_data:/data
+    command: server /data --console-address ":9001"
+    networks:
+      - music-node2-net
+
+  backup-runner:
+    profiles: ["backup"]
+    image: music-batch:local
+    build:
+      context: .
+      dockerfile: docker/batch.Dockerfile
+    container_name: music_backup_runner
+    env_file:
+      - .env
+    environment:
+      MINIO_ENDPOINT: ${NODE1_HOST}:${MINIO_EXTERNAL_PORT:-19000}
+      REDIS_LOCK_URL: redis://:${REDIS_PASSWORD}@${NODE1_HOST}:${CELERY_REDIS_HOST_PORT:-${REDIS_PORT:-6379}}/1
+      AIRFLOW_POSTGRES_HOST: ${NODE1_HOST}
+      BPR_POSTGRES_HOST: ${NODE1_HOST}
+      BPR_POSTGRES_PORT: ${BPR_POSTGRES_PORT:-5433}
+      HBASE_HOST: ${NODE1_HOST}
+      REDIS_CELERY_URL: redis://:${REDIS_PASSWORD}@${NODE1_HOST}:${CELERY_REDIS_HOST_PORT:-${REDIS_PORT:-6379}}/0
+      SPEED_REDIS_URL: redis://:${REDIS_PASSWORD}@${NODE1_HOST}:${REDIS_SPEED_HOST_PORT:-6380}/0
+    volumes:
+      - ./scripts:/app/scripts:ro
+      - ./common:/app/common:ro
+    command: ["python", "-m", "scripts.backup"]
+    restart: "no"
+    networks:
+      - music-node2-net

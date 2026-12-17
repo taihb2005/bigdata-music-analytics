@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from filelock import FileLock
+from common.locks import distributed_lock
 
 from batch.common.config import BatchSilverConfig
 from batch.datalake.storage import MinioStorageClient, StorageClient
@@ -162,10 +162,12 @@ class SparkBronzeToSilverJob:
         """Thực thi quy trình 6 bước chuẩn trên Spark và tự đóng SparkSession khi kết thúc."""
         from batch.silver.job import PipelineRunReport
 
-        self.config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = FileLock(str(self.config.lock_file_path), timeout=60)
-
-        with lock:
+        with distributed_lock(
+            "silver_job",
+            fallback_path=self.config.lock_file_path,
+            timeout=1800,
+            blocking_timeout=60,
+        ):
             try:
                 self.delta.ensure_all_tables()
 

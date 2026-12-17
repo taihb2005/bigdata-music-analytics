@@ -5,7 +5,7 @@ import time
 import uuid
 from pathlib import Path
 
-from filelock import FileLock
+from common.locks import distributed_lock
 from jsonschema import ValidationError
 
 from .cache import PersistentMetadataCache
@@ -265,10 +265,13 @@ def _new_batch_delta():
 
 
 def _append_batch_records(directory, events_records, rejected_records):
-    """Ghi nối events và dead-letter của 1 user vào file run dùng chung dưới FileLock."""
+    """Ghi nối events và dead-letter của 1 user vào file run dùng chung dưới lock phân tán."""
     if not events_records and not rejected_records:
         return
-    with FileLock(str(directory / ".batch.lock")):
+    with distributed_lock(
+        f"producer:{Path(directory).name}",
+        fallback_path=Path(directory) / ".batch.lock",
+    ):
         if events_records:
             with (directory / "events.jsonl").open("a", encoding="utf-8") as events_fh:
                 for record in events_records:
@@ -289,7 +292,7 @@ def _commit_batch_delta(
     topic=None,
     error_type=None,
 ):
-    """Cộng dồn thống kê của shard vào `summary.json` dùng chung dưới FileLock."""
+    """Cộng dồn thống kê của shard vào `summary.json` dùng chung dưới lock phân tán."""
     numeric_keys = (
         "users_processed",
         "users_with_events",
@@ -302,7 +305,10 @@ def _commit_batch_delta(
         "metadata_incomplete",
         "delivered",
     )
-    with FileLock(str(directory / ".batch.lock")):
+    with distributed_lock(
+        f"producer:{Path(directory).name}",
+        fallback_path=Path(directory) / ".batch.lock",
+    ):
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
         for key in numeric_keys:
             summary[key] = summary.get(key, 0) + delta[key]

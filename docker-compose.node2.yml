@@ -1,0 +1,30 @@
+# ==============================================================================
+# Docker Compose Root Entrypoint cho Node 2 (Máy Windows mở rộng)
+#
+# Khởi chạy từ thư mục gốc dự án:
+#   - Toàn bộ scale-out (Kafka 2 + Airflow Workers + Speed + Serving):
+#       docker compose -f docker-compose.node2.yml --profile all up -d --build
+#   - Chỉ thêm Kafka Broker 2:
+#       docker compose -f docker-compose.node2.yml --profile kafka up -d
+#   - Dựng MinIO Backup đích (nếu đặt trên máy này):
+#       docker compose -f docker-compose.node2.yml --profile backup-minio up -d
+#   - Chạy Backup thủ công sang Backup MinIO:
+#       docker compose -f docker-compose.node2.yml --profile backup run --rm backup-runner
+# ==============================================================================
+name: bigdata-music-node2
+
+include:
+  - path:
+      - docker/compose/node2-scale.yml
+    project_directory: .
+    env_file: .env
+
+networks:
+  music-node2-net:
+    name: music-node2-net
+    driver: bridge
+
+volumes:
+  kafka_node2_data:
+  ollama_node2_models:
+  backup_minio_data:

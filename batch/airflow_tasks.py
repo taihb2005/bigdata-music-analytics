@@ -195,8 +195,8 @@ def vacuum_silver_tables(
     dry_run: bool = False,
     include_quality: bool = True,
 ) -> dict[str, Any]:
-    """Ensure all Spark sessions/JVM are stopped and GC'd, then run delta-rs VACUUM under FileLock."""
-    from filelock import FileLock
+    """Ensure all Spark sessions/JVM are stopped and GC'd, then run delta-rs VACUUM under distributed lock."""
+    from common.locks import distributed_lock
 
     from batch.common.config import BatchSilverConfig
     from batch.silver.delta_writer import DeltaLakeManager
@@ -205,9 +205,13 @@ def vacuum_silver_tables(
 
     config = BatchSilverConfig.from_env_and_args()
     eff_retention = config.vacuum_retention_hours if retention_hours is None else int(retention_hours)
-    config.lock_file_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with FileLock(str(config.lock_file_path), timeout=60):
+        with distributed_lock(
+            "silver_job",
+            fallback_path=config.lock_file_path,
+            timeout=1800,
+            blocking_timeout=60,
+        ):
             report = DeltaLakeManager(config).vacuum_silver_tables(
                 retention_hours=eff_retention,
                 dry_run=bool(dry_run),

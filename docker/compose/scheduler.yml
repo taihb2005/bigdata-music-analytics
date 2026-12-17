@@ -20,6 +20,9 @@ x-airflow-common: &airflow-common
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env}:${AIRFLOW_POSTGRES_PASSWORD:?Set AIRFLOW_POSTGRES_PASSWORD in .env}@airflow-postgres/${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}
     AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://${AIRFLOW_POSTGRES_USER:?Set AIRFLOW_POSTGRES_USER in .env}:${AIRFLOW_POSTGRES_PASSWORD:?Set AIRFLOW_POSTGRES_PASSWORD in .env}@airflow-postgres/${AIRFLOW_POSTGRES_DB:?Set AIRFLOW_POSTGRES_DB in .env}
     AIRFLOW__CELERY__BROKER_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
+    REDIS_LOCK_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/1
+    LOCK_BACKEND: ${LOCK_BACKEND:-redis}
+    LOCK_FALLBACK_TO_FILE: ${LOCK_FALLBACK_TO_FILE:-true}
     AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
     AIRFLOW__CORE__DEFAULT_TIMEZONE: UTC
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
@@ -34,6 +37,7 @@ x-airflow-common: &airflow-common
     - ./common:/opt/airflow/app/common:ro
     - ./batch:/opt/airflow/app/batch:ro
     - ./stream:/opt/airflow/app/stream:ro
+    - ./scripts:/opt/airflow/app/scripts:ro
     - ./data/producer:/opt/airflow/data/producer
     - ./data/delta:/opt/airflow/data/delta
     - ./data/embeddings:/opt/airflow/data/embeddings
@@ -57,6 +61,8 @@ services:
       POSTGRES_USER: ${AIRFLOW_POSTGRES_USER}
       POSTGRES_PASSWORD: ${AIRFLOW_POSTGRES_PASSWORD}
       POSTGRES_DB: ${AIRFLOW_POSTGRES_DB}
+    ports:
+      - "${HOST_BIND_IP:-127.0.0.1}:${AIRFLOW_POSTGRES_PORT:-5432}:5432"
     volumes:
       - airflow_postgres_data:/var/lib/postgresql/data
     healthcheck:

@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import uuid
 
@@ -15,7 +16,12 @@ class KafkaDeliveryError(RuntimeError):
 def init_topics(settings):
     admin = AdminClient({"bootstrap.servers": settings.bootstrap})
     names = (settings.topic, settings.dlq, settings.demo_topic, settings.demo_topic + ".dlq")
-    futures = admin.create_topics([NewTopic(n, num_partitions=3, replication_factor=1) for n in names], request_timeout=30)
+    num_partitions = int(getattr(settings, "num_partitions", None) or os.getenv("KAFKA_TOPIC_PARTITIONS", "3"))
+    replication_factor = int(getattr(settings, "replication_factor", None) or os.getenv("KAFKA_REPLICATION_FACTOR", "1"))
+    futures = admin.create_topics(
+        [NewTopic(n, num_partitions=num_partitions, replication_factor=replication_factor) for n in names],
+        request_timeout=30,
+    )
     for name, future in futures.items():
         try:
             future.result()
