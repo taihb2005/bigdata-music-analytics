@@ -1,0 +1,11 @@
+services:
+  cloudflared:
+    profiles: ["serving", "tools"]
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared-bigdata
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    networks:
+      - music-net

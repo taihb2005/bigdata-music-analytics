@@ -100,8 +100,8 @@ def prepare(spark, silver):
 
     top_genre_time = spark.sql("""
         WITH top_tags AS (SELECT tag, hang FROM group_genre WHERE hang <= 8)
-        SELECT gio_utc, thu_iso, tag, sum(w) AS n
-        FROM genre_events JOIN /*+ BROADCAST(top_tags) */ top_tags USING (tag)
+        SELECT /*+ BROADCAST(top_tags) */ gio_utc, thu_iso, tag, sum(w) AS n
+        FROM genre_events JOIN top_tags USING (tag)
         GROUP BY gio_utc, thu_iso, tag
     """).persist(StorageLevel.DISK_ONLY)
     top_genre_time.createOrReplaceTempView("top_genre_time")
@@ -135,9 +135,9 @@ def distribution(dimensions, calendar):
             FROM user_weekday_hour GROUP BY user, {dimensions}
         ),
         totals AS (
-            SELECT {dimensions}, sum(n) AS so_luot, count(*) AS so_user_co_nghe,
+            SELECT /*+ BROADCAST(user_totals) */ {dimensions}, sum(n) AS so_luot, count(*) AS so_user_co_nghe,
                    round(100 * sum(CAST(n AS DOUBLE) / listens) / (SELECT total_users FROM _gold_stats), 2) AS share_pct
-            FROM user_bins JOIN /*+ BROADCAST(user_totals) */ user_totals USING (user)
+            FROM user_bins JOIN user_totals USING (user)
             GROUP BY {dimensions}
         )
         SELECT {dimensions}, coalesce(so_luot, 0L) AS so_luot,
@@ -158,8 +158,8 @@ def genre_by_time(dimension, start, end):
             FROM top_genre_time GROUP BY {dimension}, tag
         ),
         grid AS (
-            SELECT CAST(id AS INT) AS {dimension}, tag, hang
-            FROM range({start}, {end + 1}) CROSS JOIN /*+ BROADCAST(top_tags) */ top_tags
+            SELECT /*+ BROADCAST(top_tags) */ CAST(id AS INT) AS {dimension}, tag, hang
+            FROM range({start}, {end + 1}) CROSS JOIN top_tags
         )
         SELECT {dimension}, tag, hang, coalesce(n, 0D) AS luot_quy_doi,
                100 * coalesce(n, 0D) / nullif(sum(n) OVER (PARTITION BY {dimension}), 0) AS share_pct
